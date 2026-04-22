@@ -1,0 +1,201 @@
+---
+title: "Agent population: IPF consumers and Soul Agents"
+description: "Oransim simulates POP_SIZE-scalable virtual consumers calibrated via IPF, with optional LLM-backed Soul Agent personas for qualitative creative evaluation."
+---
+
+Oransim's agent layer simulates a population of virtual consumers whose demographics match real Chinese market distributions. By default, `StatisticalAgents` runs a fully vectorised decision model over the entire population at CPU speed. For qualitative evaluation — reading your actual creative copy and producing human-like reactions — the top-K most salient agents can be upgraded to LLM-backed Soul Agent personas.
+
+## StatisticalAgents: IPF-calibrated virtual consumers
+
+The base population is generated via **Iterative Proportional Fitting** (IPF, Deming & Stephan 1940) to match marginal distributions across five demographic dimensions:
+
+| Dimension | Values |
+|---|---|
+| Age | Six buckets: 15–24, 25–34, 35–44, 45–54, 55–64, 65+ |
+| Gender | Male, Female |
+| City tier | Tier 0 (北京/上海/深圳/广州) through Tier 4 |
+| Income | 10-point scale (0–9) |
+| Platform | Platform-specific priors |
+
+Each agent in the population carries:
+
+- **Demographics** — age bucket, gender, city tier, specific city name
+- **Occupation** — drawn from the occupation distribution
+- **Interest vector** — 64-dimensional continuous interest embedding
+- **Big Five psychographics** — 5-dimensional (openness, conscientiousness, extraversion, agreeableness, neuroticism)
+- **Latent state** — 16-dimensional drift vector for fatigue and context
+- **Platform-specific engagement priors** — activity scores per platform
+- **Social graph embeddings** — peer influence weights
+
+### How `StatisticalAgents.simulate` works
+
+Given an `ImpressionResult` from the world model, the agent layer computes `click_prob`, `engage_prob`, and `convert_prob` for every shown agent in a single vectorised pass. All numpy — 100k agents in under 50 ms.
+
+```python
+from oransim.agents.statistical import StatisticalAgents
+from oransim.data.population import Population
+
+pop = Population(N=100_000, seed=42)
+agents = StatisticalAgents(pop)
+
+outcome = agents.simulate(
+    impression=impression_result,
+    creative=creative,
+    kol=kol,
+    rng_seed=1,
+    macro_ctr_lift=1.1,   # e.g., holiday uplift
+    macro_cvr_lift=1.0,
+)
+
+# Aggregate into campaign KPIs
+kpis = StatisticalAgents.aggregate_kpis(
+    outcome, impression_result, budget=100_000.0
+)
+print(kpis)
+# {"impressions": ..., "clicks": ..., "conversions": ...,
+#  "ctr": ..., "cvr": ..., "roi": ..., "revenue": ..., "cost": ...}
+```
+
+The `u_noise` field in `OutcomeBatch` exposes each agent's sampled noise — the abduction handle for Pearl Step 1. For counterfactual evaluation, passing `fixed_noise=outcome.u_noise` replays the same individual-level noise with a different treatment, yielding individual treatment effects.
+
+## SoulAgentPool: LLM-backed personas
+
+The top-K most salient agents for a scenario are upgraded to **Soul Agent personas** (`SOUL_POOL_N` configurable; default 100 for the OSS demo, scalable to 10k+ via Ray in Enterprise Edition).
+
+Each Soul Agent has a **persona card** generated from its demographic vector:
+
+```text
+25岁女·深圳·设计师·月入分位7/10
+兴趣：美妆, 穿搭, 旅行, 咖啡, 健身
+原型画像：Z 世代美妆早鸟
+常看内容：美妆 / 穿搭 / 咖啡
+不爱看：汽车 / 理财 / 游戏
+性格：喜欢尝新，外向爱分享
+性格特征：
+  • 对新鲜事物特别敏感
+  • 爱分享 · 晒图评论频繁
+```
+
+The archetype label (e.g., "Z 世代美妆早鸟", "理性科技中产") is derived from the agent's interest vector via tag-level activation scoring against 8 pre-defined archetype anchors.
+
+## Two modes: template vs LLM-decider
+
+<AccordionGroup>
+  <Accordion title="Template mode (default — zero LLM cost)">
+    Click decision is a Bernoulli draw against the per-agent `click_prob` from `StatisticalAgents`, with a **+40% niche-match boost** if the persona's interest tags align with the KOL's niche. The persona then picks consistent template `reason`, `comment`, and `feel` values matching the decision outcome.
+
+    - **Decision**: Bernoulli against `click_prob` (with niche-lift)
+    - **Reasoning**: deterministic template selection from positive/negative pools
+    - **Cost**: zero LLM calls
+    - **Reproducibility**: deterministic given seed
+    - **Use for**: CATE / ROI numerical reproducibility, CI, bulk simulation
+
+    ```python
+    results = soul_pool.infer_batch(
+        creative=creative,
+        outcome_click_probs=click_probs_by_agent_id,
+        kol=kol,
+        platform="xhs",
+        n_sample=10,
+        seed=7,
+        use_llm=False,   # template mode
+    )
+    # result["source"] == "mock"
+    ```
+  </Accordion>
+  <Accordion title="LLM-decider mode (Park et al. 2023 style)">
+    A real LLM (OpenAI / Anthropic / Gemini / Qwen via the configured provider) receives the full persona card + creative caption + KOL context and returns a structured JSON. **The LLM's `will_click` is the agent's decision** — it is not overridden by the statistical `click_prob`. The statistical probability is available as a prior in the prompt.
+
+    Response schema:
+    ```json
+    {
+      "will_click": true,
+      "reason": "文案挺真诚 不像硬广",
+      "comment": "种草了",
+      "feel": "心动",
+      "purchase_intent_7d": 0.72,
+      "source": "llm"
+    }
+    ```
+
+    - **Decision**: LLM output (`will_click`)
+    - **Reasoning**: real LLM generation
+    - **Cost**: one LLM call per persona (deduplicated by key)
+    - **Reproducibility**: non-deterministic unless `LLM_TEMPERATURE=0`
+    - **Use for**: qualitative creative feedback, `soul_feedback` schema, `group_chat`
+
+    ```python
+    results = soul_pool.infer_batch(
+        creative=creative,
+        outcome_click_probs=click_probs_by_agent_id,
+        kol=kol,
+        platform="xhs",
+        n_sample=10,
+        use_llm=True,    # LLM-decider mode
+    )
+    # result["source"] == "llm"
+    ```
+
+    Enable via `use_llm=true` on the `/api/predict` request body.
+  </Accordion>
+</AccordionGroup>
+
+## Cost controls
+
+LLM call cost is managed through three mechanisms:
+
+<CardGroup cols={3}>
+  <Card title="Request coalescing" icon="merge">
+    In-flight dedup pool (`llm_dedup`) deduplicates by `(persona_card, creative_caption, platform, kol_name, visual_style, music_mood, duration_sec)` key. If two concurrent requests have matching keys, only one LLM call is made and the result is shared.
+  </Card>
+  <Card title="Persona card caching" icon="database">
+    Persona cards are generated once per agent index and reused across requests. Stream memory (`stream_memory`) optionally persists per-persona reaction history across sessions to enrich future prompts.
+  </Card>
+  <Card title="SOUL_POOL_N" icon="sliders">
+    Configurable pool size. Default: 100 for the OSS demo. Scales to 1,000+ with thread pool concurrency (`LLM_CONCURRENCY` env var), and to 10k+ with the Ray actor pool in Enterprise Edition.
+  </Card>
+</CardGroup>
+
+## Universal Embedding Bus (UEB)
+
+Every data source flows through the **Universal Embedding Bus** — a shared `Embedder` ABC that produces a fixed-768-dim vector. Downstream modules (world model, agent layer, causal engine) never see modality-specific code.
+
+```python
+from oransim.runtime.embedding_bus import BUS, bootstrap_default_sources
+
+# Boot with default embedders
+bootstrap_default_sources()
+
+# List all registered sources
+for source in BUS.list_sources():
+    print(source["source"], source["modality"], source["n_items"])
+
+# Embed and search
+query_vec = BUS._sources["creative_caption"].embedder.embed("春季护肤推荐")
+results = BUS.search(query_vec, source_name="creative_caption", top_k=5)
+```
+
+**Shipped today (v0.2):**
+
+| Embedder | Modality | Backend |
+|---|---|---|
+| `RealTextEmbedder` | text | `text-embedding-3-small` via OpenAI-compat API; falls back to deterministic SHA-256 hash embedder |
+| `TabularEmbedder` | tabular | Random projection; production: TabNet/SAINT |
+| `CategoricalEmbedder` | categorical | Hash-based lookup |
+| `TimeSeriesEmbedder` | timeseries | Fourier features; production: PatchTST |
+| `GeoEmbedder` | geospatial | Sinusoidal positional encoding |
+| `EventEmbedder` | event | Composite text + categorical |
+
+**Stubs for v0.5** (raise `NotImplementedError` pointing to `ROADMAP.md#v05`):
+
+| Stub | Planned backends |
+|---|---|
+| `ImageEmbedderStub` | CLIP, Qwen-VL, SigLIP, ImageBind |
+| `VideoEmbedderStub` | I-JEPA v2, TimeSformer, VideoMAE v2, Qwen-VL video |
+| `AudioEmbedderStub` | Whisper-v3 encoder, CLAP, AudioMAE |
+
+Dropping a real implementation is a ~50-line `Embedder` subclass with no downstream changes. See `backend/oransim/runtime/embedding_bus.py`.
+
+<Tip>
+The `RealTextEmbedder` path is shared across the entire stack — creative caption embedding, KOL content match, soul-agent persona matching, and the LightGBM world model's PCA input all use the same UEB source. Switching to a better text embedder automatically improves all of these.
+</Tip>

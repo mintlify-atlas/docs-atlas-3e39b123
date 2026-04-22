@@ -1,0 +1,179 @@
+---
+title: "Run counterfactual campaigns with the do()-operator"
+description: "Use Oransim's causal do()-operator to answer what-if questions: swap KOLs mid-campaign, reallocate budget, or compare platform allocations post-mortem."
+---
+
+Oransim's counterfactual engine is built on Pearl's do()-calculus — not correlation or regression. A counterfactual query asks: *given everything that actually happened (or was planned), what would the outcome have been if we had intervened on one variable?* This is distinct from asking what correlates with good outcomes in historical data.
+
+The engine implements the Pearl three-step evaluation:
+
+1. **Abduction** — freeze the noise terms from the baseline scenario (at the agent layer, reuse sampled noise; at the causal graph layer, freeze per-node residuals).
+2. **Action** — apply the `do()` intervention to the specified node(s), overriding their observed values.
+3. **Prediction** — propagate the intervention through the causal graph via topological sort (using the SCC condensation for the cyclic subgraph), producing the counterfactual outcome.
+
+This guarantees that counterfactual differences are causal, not confounded by demographic or seasonal effects shared between the baseline and intervention scenarios.
+
+## Three use cases
+
+### 1. Pre-launch: rank creative × KOL × budget combinations
+
+Before spending anything, submit 24 (or more) `POST /api/predict` calls with different `creative`, `platform_alloc`, and `total_budget` combinations. Compare their P50 ROI and P35/P65 bands to rank combinations and select the top 3 to actually test in market.
+
+```bash
+# Run prediction for creative A, mid-tier KOL, 100k budget
+curl -s -X POST http://localhost:8001/api/predict \
+  -H "Content-Type: application/json" \
+  -d '{
+    "creative": {
+      "caption": "春日护肤新品 · 敏感肌专属修护精华",
+      "duration_sec": 30,
+      "visual_style": "bright"
+    },
+    "total_budget": 100000,
+    "platform_alloc": {"xhs": 0.7, "douyin": 0.3},
+    "kol_niche": "beauty",
+    "use_llm": false,
+    "enable_kol_ilp": true
+  }' | jq '{roi: .kpis.roi, impressions: .kpis.impressions}'
+```
+
+The `kol_optimizer` schema in `schema_outputs` gives the optimal KOL mix for the specified objective. Use `kol_content_match` scores to filter out KOLs whose audience doesn't align with the creative niche.
+
+### 2. Mid-campaign: swap KOLs via the intervene endpoint
+
+On day 3 of a live campaign, CTR is below target. You want to know: if we replaced KOL A with KOL B and reallocated budget, how much would the 14-day ROI path change?
+
+Use `POST /api/predict_v1/intervene` with a `do` dict specifying the intervention. The CCG (Causal Computation Graph) routes the intervention, invalidates downstream cached nodes, and reruns only the affected subgraph:
+
+```bash
+curl -s -X POST http://localhost:8001/api/predict_v1/intervene \
+  -H "Content-Type: application/json" \
+  -d '{
+    "base": {
+      "creative": {
+        "caption": "春日护肤新品 · 敏感肌专属修护精华",
+        "duration_sec": 30,
+        "visual_style": "bright"
+      },
+      "total_budget": 100000,
+      "platform_alloc": {"xhs": 0.6, "douyin": 0.4},
+      "kol_niche": "beauty",
+      "use_llm": false
+    },
+    "do": {
+      "impression": null
+    }
+  }'
+```
+
+The response includes `intervened_nodes` (confirming which graph nodes were overridden), updated `kpis`, the 14-day `lifecycle` path under the intervention, and a `trace` showing per-node timing.
+
+<Info>
+The set of nodes that accept `do()` interventions is listed at `GET /api/dag` under the `intervenable: true` property on each node. Pass the node name and a pre-computed value (or `null` to force recomputation from the intervened ancestors) in the `do` dict.
+</Info>
+
+### 3. Post-mortem: load actuals and compare platform allocations
+
+After a campaign completes below target, you want to know: if we had concentrated all spend on XHS instead of splitting with Douyin, what would ROI have been?
+
+Create a sandbox session with the actual campaign parameters, then call the counterfactual endpoint with the alternative platform allocation:
+
+<Steps>
+  <Step title="Create a sandbox session with the actual campaign">
+    ```bash
+    SESSION=$(curl -s -X POST http://localhost:8001/api/sandbox/session \
+      -H "Content-Type: application/json" \
+      -d '{
+        "creative": {
+          "caption": "春日护肤新品 · 敏感肌专属修护精华",
+          "duration_sec": 30,
+          "visual_style": "bright"
+        },
+        "total_budget": 100000,
+        "platform_alloc": {"xhs": 0.4, "douyin": 0.6}
+      }' | jq -r '.session_id')
+    echo "Session: $SESSION"
+    ```
+  </Step>
+  <Step title="Run the counterfactual with full XHS allocation">
+    ```bash
+    curl -s -X POST "http://localhost:8001/api/sandbox/session/$SESSION/counterfactual" \
+      -H "Content-Type: application/json" \
+      -d '{
+        "platform_alloc": {"xhs": 1.0}
+      }' | jq '{
+        baseline_roi: .baseline_kpis.roi,
+        counterfactual_roi: .counterfactual_kpis.roi,
+        roi_delta: .delta.roi
+      }'
+    ```
+  </Step>
+  <Step title="Interpret the result">
+    The response contains `baseline_kpis`, `counterfactual_kpis`, `delta` (signed difference), and `cate` (Conditional Average Treatment Effect across demographics). A positive `delta.roi` confirms the alternative allocation would have outperformed.
+  </Step>
+</Steps>
+
+## CCG-routed predictions with POST /api/predict_v1
+
+The `/api/predict_v1` endpoint runs the same pipeline as `/api/predict` but executes it via the Causal Computation Graph (CCG). Benefits over the standard endpoint:
+
+- Per-node timing trace (`trace` field) for observability
+- Automatic result caching across repeated calls with identical inputs
+- First-class `do()` intervention support via `/api/predict_v1/intervene`
+
+```bash
+curl -s -X POST http://localhost:8001/api/predict_v1 \
+  -H "Content-Type: application/json" \
+  -d '{
+    "creative": {
+      "caption": "限量联名款 · 国风美妆礼盒",
+      "duration_sec": 20
+    },
+    "total_budget": 50000,
+    "platform_alloc": {"xhs": 1.0},
+    "use_llm": false
+  }' | jq '{kpis: .kpis, graph_nodes: (.graph | keys | length)}'
+```
+
+## Sandbox sessions for iterative what-if
+
+The sandbox API lets you build an interactive session around a baseline scenario, then apply patches and compare results without re-running the full pipeline each time:
+
+| Endpoint | Method | Description |
+|---|---|---|
+| `/api/sandbox/session` | `POST` | Create a new session from a `SessionCreateRequest` |
+| `/api/sandbox/session/{sid}` | `GET` | Retrieve current session state and snapshot |
+| `/api/sandbox/session/{sid}` | `PATCH` | Apply incremental changes (`total_budget`, `platform_alloc`) |
+| `/api/sandbox/session/{sid}/counterfactual` | `POST` | Compare intervention against the baseline, not the current state |
+| `/api/sandbox/session/{sid}/lifecycle` | `GET` | Fetch 14-day Hawkes diffusion curve for the current scenario |
+| `/api/sandbox/session/{sid}/explain` | `POST` | Get soul-agent explanations for the current scenario |
+| `/api/sandbox/session/{sid}/undo` | `POST` | Revert to the previous snapshot |
+
+<Note>
+Sandbox sessions are process-local in OSS. Sessions created on one worker are invisible to others. Always run a single worker — see the [deployment guide](/guides/deployment).
+</Note>
+
+### Budget-slider vs. full recomputation
+
+When you `PATCH` only `total_budget`, the sandbox uses a closed-form Hill saturation + frequency-fatigue formula to update KPIs (`mode: "fast_approx"` in the response). This keeps budget sliders responsive.
+
+When you change `platform_alloc`, `creative`, or `kol_per_platform`, the sandbox triggers a full model re-run (`mode: "counterfactual"` or `"full_rerun"` in the response). The cached agent pool is reused, so this is faster than the initial baseline run but not instantaneous.
+
+## The counterfactual schema in the response
+
+The `counterfactual` key in `schema_outputs` contains the pre-computed counterfactual result from the main `/api/predict` call. It includes:
+
+```json
+{
+  "counterfactual": {
+    "baseline_kpis": { "roi": 2.1, "clicks": 12000 },
+    "counterfactual_kpis": { "roi": 3.4, "clicks": 18000 },
+    "delta": { "roi": 1.3, "clicks": 6000 },
+    "intervention": { "platform_alloc": { "xhs": 1.0 } },
+    "mode": "counterfactual",
+    "cate": [...]
+  }
+}
+```
+
+The `mode` field distinguishes how the counterfactual was computed: `"fast_approx"` (Hill-curve closed form, budget-only), `"counterfactual"` (Pearl three-step, intervention on graph nodes), or `"full_rerun"` (complete pipeline re-execution for creative/KOL changes).

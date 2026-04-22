@@ -1,0 +1,205 @@
+---
+title: "14-day Hawkes diffusion forecasting"
+description: "Oransim models 14-day engagement cascades using a parametric Hawkes baseline or Causal Neural Hawkes with do()-operator counterfactual rollout support."
+---
+
+After the causal engine evaluates the `do()` intervention, a diffusion model projects how engagement cascades across the 14-day horizon. Oransim provides two implementations: a classical parametric Hawkes process that runs with zero GPU requirements, and a research-grade Causal Neural Hawkes Process with Transformer-parameterized intensity and first-class support for counterfactual rollouts.
+
+## Two diffusion models
+
+| | `ParametricHawkes` | `CausalNeuralHawkesProcess` |
+|---|---|---|
+| Backbone | Exponential-kernel multivariate Hawkes (Hawkes 1971) | Transformer TPP (Zuo et al., ICML 2020) |
+| Intensity | Closed-form analytical | Softplus-activated linear head over Transformer state |
+| Sampler | Ogata (1981) thinning | Ogata (1981) thinning with per-block KV cache |
+| Counterfactual | `mute_at_min` truncation | Full `do()` rollout (Geng et al., NeurIPS 2022) |
+| GPU required | No | Optional (`device: "auto"`) |
+| Weights | Prior-initialized; train with `train_parametric_hawkes.py` | Pending v0.2; train with `train_neural_hawkes.py` |
+| Benchmark role | Baseline | Primary |
+
+## Parametric Hawkes: classical baseline
+
+The `ParametricHawkes` model uses an exponential-kernel multivariate Hawkes process (Hawkes 1971). The intensity of event type `k` at time `t` given history is:
+
+$$\lambda_k(t) = \mu_k + \sum_{t_i < t,\, k_i = j} \alpha_{jk} \cdot e^{-\beta_k (t - t_i)}$$
+
+where `μ_k` is the baseline rate, `α` is the cross-type excitation matrix, and `β_k` is the per-type decay rate. The closed-form log-likelihood makes fitting fast; the Ogata (1981) thinning algorithm handles sampling.
+
+```python
+from oransim.diffusion import get_diffusion_model
+
+ph = get_diffusion_model("parametric_hawkes")
+
+# Forecast from seed events
+forecast = ph.forecast(
+    seed_events=[(0.0, "impression"), (12.0, "like"), (48.0, "share")]
+)
+print(forecast.per_type_totals)
+# {"impression": 124.0, "like": 38.0, "share": 12.0, ...}
+print(len(forecast.daily_buckets))   # 14 — one list per day
+```
+
+## Causal Neural Hawkes Process: research-grade model
+
+The `CausalNeuralHawkesProcess` is a Transformer-parameterized temporal point process with explicit treatment/organic event typing and an intervention-aware intensity decoder.
+
+**Research lineage:**
+- **Mei & Eisner (NeurIPS 2017)** — The Neural Hawkes Process; continuous-time LSTM neural intensity function
+- **Zuo et al. (ICML 2020)** — Transformer Hawkes Process; self-attention encoder replacing the original CT-LSTM — the architectural backbone of this implementation
+- **Shchur et al. (ICLR 2020)** — Intensity-Free Learning of TPPs; motivated the closed-form inter-event time head
+- **Chen et al. (ICLR 2021)** — Neural Spatio-Temporal Point Processes; Monte Carlo compensator integration
+- **Geng et al. (NeurIPS 2022)** — Counterfactual Temporal Point Processes; the `do()` intervention semantics for marked point processes
+
+### Event typing for intervention awareness
+
+Every event in the stream carries a treatment label:
+
+- **`organic`** (treatment_id=0) — events that occur naturally without paid boost
+- **`paid_boost`** (treatment_id=1) — events triggered by paid amplification; any event name prefixed with `paid_` is classified as treatment
+
+This distinction enables intervention queries: "what if we had stopped boosting on day 3?" is answered by zeroing out treatment event tokens after minute 4320.
+
+### Efficient Ogata thinning with KV cache
+
+The neural Hawkes forecast sampler uses per-block KV caching to reduce per-iteration cost from O(N²) to O(N):
+
+<Steps>
+  <Step title="Seed the cache">
+    Run a single full-sequence forward pass over the seed events. This seeds each Transformer block's K/V cache with the event history. Cost: O(N²) — one-time.
+  </Step>
+  <Step title="Sample a candidate">
+    Compute λ̄ = 1.2 · Σλ_k(t_last). Draw candidate gap `dt ~ Exp(λ̄)` → candidate time `τ = t + dt`.
+  </Step>
+  <Step title="Incremental forward">
+    Append a single virtual-τ token and run an incremental forward: one new Q attends to the full cached K/V. Cost: O(N) — no full re-run.
+  </Step>
+  <Step title="Accept/reject">
+    Re-compute λ(τ) at the candidate time. Accept with probability Σλ_k(τ) / λ̄. On reject, roll back the virtual-τ token from the cache. On accept, update the cache with the real event type and treatment label.
+  </Step>
+</Steps>
+
+### Python API
+
+```python
+from oransim.diffusion import get_diffusion_model
+
+nh = get_diffusion_model("causal_neural_hawkes")
+
+# Factual forecast
+factual = nh.forecast(
+    seed_events=[(0, "impression"), (12, "like")]
+)
+print(factual.per_type_totals)
+print(factual.daily_buckets)   # 14 × K array of daily event counts per type
+
+# Counterfactual: stop all paid boosting after day 3 (minute 4320)
+seed_events = [(0, "impression"), (12, "like"), (100, "paid_boost")]
+cf = nh.counterfactual_forecast(
+    seed_events,
+    intervention={"mute_at_min": 4320}  # stop boosting 3 days in
+)
+print(cf.per_type_totals)
+print(cf.latent["intervention"])   # {"mute_at_min": 4320, "boost": 1.0}
+```
+
+<Note>
+Requires `pip install 'oransim[ml]'` for PyTorch. Falls back to `ParametricHawkes` if `torch` is unavailable.
+</Note>
+
+### Counterfactual rollout mechanics
+
+The counterfactual forecast implements the Geng et al. 2022 rollout with two supported interventions:
+
+<AccordionGroup>
+  <Accordion title='mute_at_min — stop paid boosting at a specific minute'>
+    After the mute boundary, all future `treatment_ids` are forced to 0 (organic), effectively zeroing out the paid-boost intensity stream. The organic intensity continues to evolve based on the history prior to the mute point.
+
+    ```python
+    cf = nh.counterfactual_forecast(
+        seed_events,
+        intervention={"mute_at_min": 4320}   # minute 4320 = day 3
+    )
+    ```
+  </Accordion>
+  <Accordion title="treatment_boost_factor — amplify or dampen paid boost intensity">
+    Multiplies the intensity of all `paid_*` event types by a scalar factor. Values > 1 amplify; values < 1 dampen. Use to model "what if we had doubled our paid boost budget?"
+
+    ```python
+    cf = nh.counterfactual_forecast(
+        seed_events,
+        intervention={"treatment_boost_factor": 2.0}
+    )
+    ```
+  </Accordion>
+</AccordionGroup>
+
+## Using via the registry
+
+Both models are accessed through `get_diffusion_model`:
+
+```python
+from oransim.diffusion import get_diffusion_model
+
+# Baseline
+ph = get_diffusion_model("parametric_hawkes")
+
+# Research-grade
+nh = get_diffusion_model("causal_neural_hawkes")
+```
+
+Or via the HTTP API:
+
+```bash
+# Baseline (default)
+POST /api/predict
+
+# Research-grade
+POST /api/v2/diffusion/forecast?model=causal_neural_hawkes
+```
+
+## Training
+
+<CodeGroup>
+
+```bash Train parametric Hawkes
+python -m backend.scripts.train_parametric_hawkes --config default
+# Fits mu, alpha, beta via EM estimator (Lewis et al. 2011)
+# Writes to data/models/parametric_hawkes/params.pkl
+```
+
+```bash Train Causal Neural Hawkes
+python -m backend.scripts.train_neural_hawkes --config default
+# Minimises negative log-likelihood with MC compensator
+# Writes to data/models/causal_neural_hawkes/model.pt
+# Requires: pip install 'oransim[ml]'
+```
+
+</CodeGroup>
+
+Both scripts consume the synthetic event streams under `data/synthetic/`. The training loop uses right-padded mini-batches with a validity mask applied to both the log-intensity sum and the compensator integral — vectorized across the batch with no per-interval Python loop.
+
+## Configuration reference
+
+```python
+from oransim.diffusion.neural_hawkes import CausalNeuralHawkesConfig
+
+cfg = CausalNeuralHawkesConfig(
+    d_model=128,
+    n_heads=8,
+    n_layers=4,
+    d_ff=512,
+    dropout=0.1,
+    horizon_days=14,
+    n_treatment_event_types=2,   # 0=organic, 1=paid_boost
+    compensator="rectangle",     # "rectangle" | "trapezoidal" | "mc"
+    n_mc_samples=20,             # used only when compensator="mc"
+    learning_rate=5e-4,
+    max_epochs=30,
+    device="auto",
+)
+```
+
+The `compensator` setting controls the NLL integration method:
+- **`rectangle`** (default) — piecewise-constant intensity using `lam[i-1]`; O(N) per stream
+- **`trapezoidal`** — linear interpolation `(lam[i-1] + lam[i]) / 2 * Δt`; lower bias when intensity is linear within intervals
+- **`mc`** — Monte Carlo with `n_mc_samples` uniform points per interval (Chen et al. 2021); highest fidelity, highest cost

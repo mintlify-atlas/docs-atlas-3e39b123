@@ -1,0 +1,220 @@
+---
+title: "Deploy Oransim with Docker or Python"
+description: "Run Oransim in production using Docker Compose or a single uvicorn worker, with guidance on CORS, multi-worker pitfalls, and recommended configuration."
+---
+
+Oransim runs as a single FastAPI process. The OSS build stores the full runtime — virtual consumer population, world model weights, Embedding Bus indexes, sandbox sessions, and brand-memory cache — in process-local singletons. This means the deployment story is straightforward: one process, one port, no external services required.
+
+<Warning>
+**Run exactly one worker.** If `WEB_CONCURRENCY`, `WORKERS`, or `UVICORN_WORKERS` is set to `2` or higher, Oransim logs a startup warning. Each worker independently boots the full ~GB runtime state. There is no cross-worker synchronization in the OSS build: sandbox sessions created on worker A are invisible to worker B, and brand-memory / UEB state diverges across requests. A Redis-backed shared-state backend is available in the Enterprise Edition.
+</Warning>
+
+## Single-worker requirement explained
+
+The runtime singletons — `api_state.WM` (world model), `api_state.POP` (agent population), `api_state.SANDBOX` (session store), `runtime.embedding_bus.BUS` (UEB) — are all initialized once during the lifespan hook on startup. Each gunicorn or uvicorn worker that forks gets its own copy:
+
+- Boot time multiplied by N workers
+- Memory multiplied by N workers (each copy is ~GB)
+- Any sandbox session or brand-memory state written on worker 1 is not visible on worker 2
+
+The correct configuration for the OSS tier is one worker. For multi-worker horizontal scaling backed by shared Redis state, contact the Enterprise Edition team.
+
+## Option 1: Docker Compose
+
+The fastest path to a running Oransim instance. Starts both the backend API and the frontend demo server with a single command.
+
+<Steps>
+  <Step title="Clone the repository">
+    ```bash
+    git clone https://github.com/OranAi-Ltd/oransim.git
+    cd oransim
+    ```
+  </Step>
+  <Step title="Create a .env file in the repo root">
+    Copy the example and fill in your API key if you want real LLM personas:
+
+    ```bash
+    cp .env.example .env
+    ```
+
+    For mock mode (no API key required):
+
+    ```bash
+    # .env
+    LLM_MODE=mock
+    SOUL_POOL_N=100
+    POP_SIZE=100000
+    PORT=8001
+    ```
+
+    For real LLM mode:
+
+    ```bash
+    # .env
+    LLM_MODE=api
+    LLM_API_KEY=sk-proj-...
+    LLM_MODEL=gpt-4o-mini
+    SOUL_POOL_N=100
+    POP_SIZE=100000
+    PORT=8001
+    ```
+  </Step>
+  <Step title="Launch with Docker Compose">
+    ```bash
+    docker compose -f docker/docker-compose.yml up --build
+    ```
+
+    This builds the backend image (`oransim/backend:v0.2.0-alpha`) and starts two containers:
+    - `oransim-backend` on port `8001` — the FastAPI API
+    - `oransim-frontend` on port `8090` — the static frontend demo
+
+    Open `http://localhost:8090` for the UI, or `http://localhost:8001/docs` for the FastAPI interactive API docs.
+  </Step>
+</Steps>
+
+The Docker Compose file passes environment variables from your `.env` file into the backend container. The frontend container is a plain `python -m http.server` serving the static files from the `frontend/` directory — no build step required.
+
+## Option 2: Direct uvicorn
+
+Install the package and start uvicorn directly. Suitable for development or when you want more control over the process.
+
+```bash
+# Install (from the repo root)
+pip install -e '.[dev]'
+
+# Mock mode (no API key)
+LLM_MODE=mock python -m uvicorn oransim.api:app \
+  --host 0.0.0.0 \
+  --port 8001
+
+# API mode with real LLM
+LLM_MODE=api \
+LLM_API_KEY=sk-proj-... \
+LLM_MODEL=gpt-4o-mini \
+python -m uvicorn oransim.api:app \
+  --host 0.0.0.0 \
+  --port 8001
+```
+
+<Warning>
+Do not pass `--workers N` with N ≥ 2 to uvicorn. It triggers the multi-worker warning and produces inconsistent state across requests.
+</Warning>
+
+To also serve the frontend:
+
+```bash
+# In a second terminal
+python -m http.server 8090 --directory frontend
+```
+
+## Environment variables for production
+
+The minimal set of environment variables for a production deployment:
+
+```bash
+# LLM
+LLM_MODE=api
+LLM_PROVIDER=openai
+LLM_BASE_URL=https://api.openai.com/v1
+LLM_API_KEY=sk-proj-...
+LLM_MODEL=gpt-4o-mini
+LLM_CONCURRENCY=15
+
+# Agent pool
+SOUL_POOL_N=100
+POP_SIZE=100000
+
+# Server
+PORT=8001
+
+# CORS — set your frontend origin; clear the regex for production
+OSIM_CORS_ORIGINS=https://your-app.example.com
+OSIM_CORS_ORIGIN_REGEX=
+```
+
+See the [configuration guide](/guides/configuration) for the full variable reference.
+
+## CORS configuration
+
+Two environment variables control which browser origins can call the API:
+
+<AccordionGroup>
+  <Accordion title="OSIM_CORS_ORIGINS — exact origin allowlist">
+    Comma-separated list of exact origins. The default allows the bundled demo frontend on `localhost:8090`. Replace this with your production frontend URL.
+
+    ```bash
+    OSIM_CORS_ORIGINS=https://your-app.example.com,https://staging.your-app.example.com
+    ```
+  </Accordion>
+  <Accordion title="OSIM_CORS_ORIGIN_REGEX — regex pattern">
+    Matched against the `Origin` header. The default admits any host on the common demo ports (`8090`, `8091`, `8092`, `8094`, `8001`), which lets a public-IP frontend reach a local backend without configuration.
+
+    For production, set this to an empty string to disable the regex:
+
+    ```bash
+    OSIM_CORS_ORIGIN_REGEX=
+    ```
+
+    Or use a tighter pattern for staging environments:
+
+    ```bash
+    OSIM_CORS_ORIGIN_REGEX=^https://[a-z-]+\.your-app\.example\.com$
+    ```
+  </Accordion>
+</AccordionGroup>
+
+## Health check
+
+The root endpoint returns the server name, version, and status. Use it for load balancer health checks and uptime monitoring:
+
+```bash
+curl http://localhost:8001/
+```
+
+```json
+{
+  "name": "Oransim",
+  "version": "0.2.0a0",
+  "status": "alpha",
+  "docs": "/docs",
+  "repo": "https://github.com/OranAi-Ltd/oransim"
+}
+```
+
+A more detailed health endpoint is available at `/api/health` (used by the Docker Compose `HEALTHCHECK`):
+
+```bash
+curl http://localhost:8001/api/health
+```
+
+## Reverse proxy setup
+
+If you run Oransim behind nginx or a similar proxy, set the upstream to the single uvicorn worker and forward the `X-Forwarded-For` and `X-Real-IP` headers. Example nginx fragment:
+
+```nginx
+location /api/ {
+    proxy_pass http://127.0.0.1:8001;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_read_timeout 300s;   # long-running predictions can take 2-5 min
+    proxy_send_timeout 300s;
+}
+```
+
+Set `proxy_read_timeout` to at least `300s` (5 minutes) to accommodate full-fat predictions with LLM souls, discourse, and group chat enabled.
+
+## Enterprise Edition for multi-worker deployments
+
+The OSS single-worker constraint is lifted in the Enterprise Edition through a Redis-backed shared-state layer:
+
+<Columns cols={2}>
+  <Card title="OSS (this guide)" icon="server">
+    Single-process. Process-local singletons. ~GB per instance. No external services. One worker.
+  </Card>
+  <Card title="Enterprise Edition" icon="network-wired">
+    Redis-backed shared state. Distributed Ray actor pool. 1M+ agents. 10k+ LLM personas in parallel. Horizontal scaling behind a load balancer.
+  </Card>
+</Columns>
+
+Contact [`cto@orannai.com`](mailto:cto@orannai.com?subject=Oransim%20Enterprise%20Data%20Access) to explore the Enterprise Edition.

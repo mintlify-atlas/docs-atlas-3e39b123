@@ -1,0 +1,202 @@
+---
+title: "Connect Oransim to LLM providers"
+description: "Configure Oransim to use OpenAI, Anthropic, Gemini, Qwen, DeepSeek, or any OpenAI-compatible gateway for soul agent personas and LLM features."
+---
+
+The soul-agent layer — virtual personas that evaluate your creative, participate in group chats, and generate natural-language feedback — routes all LLM calls through a single provider abstraction controlled by three environment variables: `LLM_PROVIDER`, `LLM_BASE_URL`, and `LLM_MODEL`. The same key also drives the text-embedding endpoint used by the Universal Embedding Bus.
+
+## Provider configuration table
+
+| `LLM_PROVIDER` | `LLM_BASE_URL` | `LLM_MODEL` example | Key variable |
+|---|---|---|---|
+| `openai` _(default)_ | `https://api.openai.com/v1` | `gpt-5.4` · `gpt-4o-mini` | `LLM_API_KEY` or `OPENAI_API_KEY` |
+| `openai` (DeepSeek) | `https://api.deepseek.com/v1` | `deepseek-chat` | `LLM_API_KEY` |
+| `openai` (vLLM local) | `http://localhost:8000/v1` | any served model | `LLM_API_KEY=local` |
+| `anthropic` | `https://api.anthropic.com` | `claude-sonnet-4-6` | `LLM_API_KEY` or `ANTHROPIC_API_KEY` |
+| `gemini` | Google default | `gemini-2.5-pro` · `gemini-2.5-flash` | `LLM_API_KEY` or `GEMINI_API_KEY` |
+| `qwen` | `https://dashscope.aliyuncs.com/api/v1` | `qwen-plus` · `qwen-turbo` | `LLM_API_KEY` or `DASHSCOPE_API_KEY` |
+
+## Per-provider setup
+
+<Tabs>
+  <Tab title="OpenAI">
+    OpenAI is the default provider. No `LLM_PROVIDER` or `LLM_BASE_URL` change needed.
+
+    ```bash
+    export LLM_MODE=api
+    export LLM_API_KEY=sk-proj-...
+    export LLM_MODEL=gpt-4o-mini   # or gpt-5.4 for highest quality
+    python -m uvicorn oransim.api:app --port 8001
+    ```
+
+    <Tip>
+    `gpt-4o-mini` offers a strong cost-to-quality trade-off for soul personas. Use `gpt-5.4` when you need maximum realism in group-chat and discourse simulations.
+    </Tip>
+  </Tab>
+  <Tab title="DeepSeek">
+    DeepSeek uses an OpenAI-compatible API. Set `LLM_BASE_URL` to the DeepSeek endpoint while keeping `LLM_PROVIDER=openai`.
+
+    ```bash
+    export LLM_MODE=api
+    export LLM_PROVIDER=openai
+    export LLM_BASE_URL=https://api.deepseek.com/v1
+    export LLM_API_KEY=sk-...         # DeepSeek API key
+    export LLM_MODEL=deepseek-chat
+    python -m uvicorn oransim.api:app --port 8001
+    ```
+  </Tab>
+  <Tab title="vLLM (local)">
+    Point Oransim at a locally running vLLM server. Set `LLM_API_KEY` to any non-empty value (`local` works) since vLLM doesn't validate it.
+
+    ```bash
+    # Start vLLM first (example)
+    python -m vllm.entrypoints.openai.api_server \
+      --model Qwen/Qwen2.5-7B-Instruct \
+      --port 8000
+
+    export LLM_MODE=api
+    export LLM_PROVIDER=openai
+    export LLM_BASE_URL=http://localhost:8000/v1
+    export LLM_API_KEY=local
+    export LLM_MODEL=Qwen/Qwen2.5-7B-Instruct
+    python -m uvicorn oransim.api:app --port 8001
+    ```
+  </Tab>
+  <Tab title="Anthropic">
+    Uses the native Anthropic Messages API (`/v1/messages`) with `system` as a top-level field.
+
+    ```bash
+    export LLM_MODE=api
+    export LLM_PROVIDER=anthropic
+    export LLM_API_KEY=sk-ant-...     # or ANTHROPIC_API_KEY
+    export LLM_MODEL=claude-sonnet-4-6
+    python -m uvicorn oransim.api:app --port 8001
+    ```
+
+    To override the base URL or API version:
+
+    ```bash
+    export ANTHROPIC_BASE_URL=https://api.anthropic.com
+    export ANTHROPIC_VERSION=2023-06-01
+    ```
+  </Tab>
+  <Tab title="Gemini">
+    Uses Google's `generateContent` API with `systemInstruction` and `contents/parts` format.
+
+    ```bash
+    export LLM_MODE=api
+    export LLM_PROVIDER=gemini
+    export LLM_API_KEY=AIza...        # or GEMINI_API_KEY / GOOGLE_API_KEY
+    export LLM_MODEL=gemini-2.5-flash # or gemini-2.5-pro
+    python -m uvicorn oransim.api:app --port 8001
+    ```
+
+    <Tip>
+    `gemini-2.5-flash` is the cost-efficient choice for soul personas. Use `gemini-2.5-pro` when you need richer reasoning for the final-report and verdict steps.
+    </Tip>
+  </Tab>
+  <Tab title="Qwen (DashScope)">
+    Uses the Alibaba DashScope native generation endpoint.
+
+    ```bash
+    export LLM_MODE=api
+    export LLM_PROVIDER=qwen
+    export LLM_API_KEY=sk-...         # or DASHSCOPE_API_KEY / QWEN_API_KEY
+    export LLM_MODEL=qwen-plus        # or qwen-turbo for lower cost
+    python -m uvicorn oransim.api:app --port 8001
+    ```
+
+    DashScope also exposes an OpenAI-compatible endpoint. To use it instead of the native format:
+
+    ```bash
+    export LLM_PROVIDER=openai
+    export LLM_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
+    export LLM_MODEL=qwen-plus
+    ```
+  </Tab>
+  <Tab title="Mock (offline)">
+    Mock mode requires no API key and returns deterministic stub responses. It is the default when `LLM_MODE` is not set.
+
+    ```bash
+    export LLM_MODE=mock
+    python -m uvicorn oransim.api:app --port 8001
+    ```
+
+    The frontend shows a yellow banner at the top when the backend is running in mock mode.
+  </Tab>
+</Tabs>
+
+## How mock mode affects soul agents
+
+When `LLM_MODE=mock` (or `use_llm=false` on the request), soul agents use **template mode**:
+
+- Click decisions are Bernoulli draws against the statistical `click_prob`, with a +40% niche-match lift applied.
+- Each persona picks a consistent template `reason`, `comment`, and `feel` field deterministically from its demographic vector.
+- Zero LLM cost. Results are reproducible given the same random seed.
+- The `source` field on each soul quote is `"template"` instead of `"llm"`.
+
+When `use_llm=true` on the request and `LLM_MODE=api`, the full LLM-decider mode activates (Park et al. 2023 Generative Agents style): the real LLM receives the full persona card, creative text, and KOL context and returns a structured JSON with `will_click`, `reason`, `comment`, `feel`, and `purchase_intent_7d`. The LLM's `will_click` becomes the agent's decision — not overridden by Bernoulli.
+
+<Info>
+For strict numerical reproducibility, stay in template mode or pin `LLM_TEMPERATURE=0`. LLM-decider mode introduces per-persona non-determinism.
+</Info>
+
+## Cost controls
+
+Three levers control LLM spend:
+
+<AccordionGroup>
+  <Accordion title="LLM_CONCURRENCY — cap parallel requests">
+    Default `15`. Limits simultaneous upstream API calls. The soul-agent layer uses an in-flight request coalescing pattern: if two personas require the same prompt, only the leader makes the API call and followers wait for the result. Lower this value to reduce burst spend; raise it to reduce wall-clock time.
+
+    ```bash
+    export LLM_CONCURRENCY=5   # conservative — slower but cheaper
+    ```
+  </Accordion>
+  <Accordion title="SOUL_POOL_N — cap persona count">
+    Default `100`. Limits the total number of LLM-backed virtual consumers. Each soul generates at least one LLM call (persona card evaluation), and optionally additional calls for group chat and discourse. At runtime, the prediction request's `n_souls` field (max `1000`) further caps the number sampled per prediction.
+
+    ```bash
+    export SOUL_POOL_N=20    # 20 LLM personas max — suitable for testing
+    ```
+  </Accordion>
+  <Accordion title="Persona card caching">
+    Persona cards (demographic vector → LLM persona description) are cached after the first call. Repeated predictions that sample the same agents do not re-invoke the LLM for persona generation — only for the creative evaluation step. This means the first prediction for a given population is the most expensive; subsequent runs over the same agent pool are significantly cheaper.
+  </Accordion>
+</AccordionGroup>
+
+## Other OpenAI-compatible gateways
+
+Any gateway that exposes an OpenAI-compatible endpoint works with `LLM_PROVIDER=openai`:
+
+<CodeGroup>
+
+```bash OpenRouter
+export LLM_PROVIDER=openai
+export LLM_BASE_URL=https://openrouter.ai/api/v1
+export LLM_API_KEY=sk-or-...
+export LLM_MODEL=anthropic/claude-sonnet-4-6
+```
+
+```bash Together AI
+export LLM_PROVIDER=openai
+export LLM_BASE_URL=https://api.together.xyz/v1
+export LLM_API_KEY=...
+export LLM_MODEL=meta-llama/Meta-Llama-3-70B-Instruct-Turbo
+```
+
+```bash Fireworks AI
+export LLM_PROVIDER=openai
+export LLM_BASE_URL=https://api.fireworks.ai/inference/v1
+export LLM_API_KEY=fw-...
+export LLM_MODEL=accounts/fireworks/models/qwen2p5-72b-instruct
+```
+
+```bash Moonshot / Kimi
+export LLM_PROVIDER=openai
+export LLM_BASE_URL=https://api.moonshot.cn/v1
+export LLM_API_KEY=sk-...
+export LLM_MODEL=moonshot-v1-8k
+```
+
+</CodeGroup>

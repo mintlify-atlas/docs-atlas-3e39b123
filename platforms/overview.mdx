@@ -1,0 +1,100 @@
+---
+title: "Platform adapter matrix and support status"
+description: "Oransim supports XHS, TikTok, Douyin, Instagram Reels, and YouTube Shorts with a pluggable DataProvider architecture. Status and roadmap for each platform."
+---
+
+Oransim organises platform integrations along two orthogonal axes: the **platform adapter** encodes platform-specific semantics (what a post looks like, what a conversion is, what a KOL is), and the **data provider** controls how that platform's data is sourced. Adding a new platform only requires a new adapter. Adding a new data source for an existing platform only requires a new provider. The two axes never need to change together.
+
+## Platform support matrix
+
+| Platform | Region | Status | Data providers | World model | Milestone |
+|---|---|---|---|---|---|
+| XHS / RedNote | Greater China | v1 | Synthetic, CSV, JSON, OpenAPI | Causal Transformer + LightGBM baseline | — |
+| TikTok | Global | MVP | Synthetic | LightGBM baseline | v0.5 (real panels) |
+| Instagram Reels | Global | MVP | Synthetic | LightGBM baseline | v0.5 (real panels) |
+| YouTube Shorts | Global | MVP | Synthetic | LightGBM baseline | v0.5 (real panels) |
+| Douyin | Greater China | MVP | Synthetic | LightGBM baseline | v0.5 (real panels) |
+| Twitter / X | Global | Planned | — | — | v0.5 |
+| Bilibili | Greater China | Planned | — | — | v1.0 |
+| LinkedIn | Global | Planned | — | — | v1.0 |
+
+### What "v1" vs "MVP" means
+
+<CardGroup cols={2}>
+  <Card title="v1 — XHS reference adapter" icon="check-circle">
+    Full data-provider paths are wired: Synthetic, CSV, JSON, and OpenAPI. The
+    XHS PRS (Platform Recommender Surrogate) ships a trained LightGBM quantile
+    pkl calibrated on synthetic XHS data. The adapter is the canonical reference
+    implementation that all other adapters are compared against.
+  </Card>
+  <Card title="MVP — config-differentiated wrappers" icon="circle-half-stroke">
+    Each MVP adapter implements the full `PlatformAdapter` interface with
+    distinct CPM, CTR, CVR, and duration priors. They pass shape tests
+    end-to-end on the synthetic LightGBM baseline but do not yet have
+    platform-specific trained PKLs or real-panel data providers. "v0.5 (real
+    panels)" is when those land.
+  </Card>
+</CardGroup>
+
+<Info>
+  The README's platform matrix and the `docs/en/platforms/index.md` matrix may
+  differ slightly in the status of Instagram Reels and YouTube Shorts — the
+  README reflects the latest shipped code. Always treat the installed adapter
+  directory structure (`backend/oransim/platforms/`) as the authoritative source
+  of truth for what ships.
+</Info>
+
+## Two-axis extensibility
+
+A prediction request flows through these two independent axes before reaching the world model:
+
+```text
+Creative + Budget
+       │
+       ▼
+PlatformAdapter ──── selects KOLs, applies platform priors (CPM / CTR / CVR)
+       │
+       ▼
+DataProvider   ──── maps raw data → CanonicalKOL / CanonicalNote / CanonicalFanProfile
+       │
+       ▼
+World Model    ──── LightGBM quantile baseline (or CausalTransformer once weights land)
+```
+
+**Platform axis** — each `PlatformAdapter` subclass in `backend/oransim/platforms/<platform>/adapter.py` encodes the recommendation dynamics, audience-skew priors, and budget-to-impression conversion for one platform.
+
+**DataProvider axis** — providers in `backend/oransim/platforms/<platform>/providers/` map vendor-specific data formats into the canonical Pydantic schemas. Swapping from `SyntheticProvider` to `CSVProvider` requires no changes to the adapter.
+
+## DataProvider types
+
+<AccordionGroup>
+  <Accordion title="Synthetic">
+    Deterministic fake KOL and note data generated from seeded random
+    distributions. Used by all MVP adapters and the XHS adapter's default
+    path. The same `kol_id` always returns the same `CanonicalKOL`, making
+    tests fully reproducible without network access.
+  </Accordion>
+  <Accordion title="CSV">
+    Loads KOL and note records from a user-exported CSV file. Useful for
+    importing data from platform dashboards or third-party analytics exports.
+    Supported on XHS v1; planned for other platforms at v0.5.
+  </Accordion>
+  <Accordion title="JSON">
+    Loads from local JSON dumps — the same format produced by
+    `backend/scripts/gen_synthetic_data.py`. The OSS demo corpus
+    (`data/synthetic/synthetic_kols.json`, `synthetic_notes.json`,
+    `synthetic_fan_profiles.json`) ships as a JSON provider target.
+  </Accordion>
+  <Accordion title="OpenAPI">
+    Connects to any REST API conforming to OpenAPI 3.0 with a mapping
+    config that translates vendor-specific field names into the canonical
+    schema. Used in the Enterprise Edition to connect to licensed platform
+    APIs (小红书千帆, 巨量引擎, etc.).
+  </Accordion>
+</AccordionGroup>
+
+## Request a new platform
+
+Open an [Adapter Request](https://github.com/OranAi-Ltd/oransim/issues/new?template=adapter_request.yml) issue on GitHub. The template asks for the platform name, region, data-source availability, key fields that differ from the XHS model, and a business case. Adapters are prioritised by community demand.
+
+If you want to implement the adapter yourself, see [Write a custom platform adapter](/platforms/writing-an-adapter).

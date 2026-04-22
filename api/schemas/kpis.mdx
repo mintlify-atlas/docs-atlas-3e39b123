@@ -1,0 +1,269 @@
+---
+title: "KPI output schema: aggregate and per-platform metrics"
+description: "The total_kpis, per_platform, and per_kol schemas return impressions, clicks, CVR, ROI, and cost with P35/P50/P65 quantile bands across all campaign arms."
+---
+
+The KPI schemas are the numerical core of every `/api/predict` response. They are always present — no feature flags required. Four schemas belong to this group: `total_kpis`, `per_platform`, `per_kol`, and `diffusion_curve`.
+
+## Quantile bands: P35, P50, P65
+
+Every KPI is returned as a point estimate (P50) plus a narrow confidence band (P35 and P65). These are quantile regression outputs from the LightGBM world model or the Causal Transformer world model, depending on which is active.
+
+- **P50** is the median prediction — use this as the headline number.
+- **P35** is the pessimistic band: 35% of simulated outcomes fall below this value.
+- **P65** is the optimistic band: 65% of simulated outcomes fall below this value.
+
+The P35–P65 interval is deliberately narrower than a standard 80% CI. It reflects run-to-run variance under the current scenario parameters, not the full epistemic uncertainty of the model. For wider uncertainty quantification, use the `audit_trace` schema.
+
+<Note>
+In LightGBM baseline mode, quantile bands are computed by three separately trained quantile regressors. In Causal Transformer mode, they come from a single model with per-arm quantile heads. The field names are identical in both cases.
+</Note>
+
+## `total_kpis` schema
+
+Aggregate KPIs across all platforms and KOLs for the full campaign.
+
+<ResponseField name="impressions" type="float" required>
+  Total predicted ad impressions across all platforms. Computed as the sum of per-platform impressions, then discounted by `cross_platform_overlap` to remove duplicate exposures.
+</ResponseField>
+
+<ResponseField name="clicks" type="float" required>
+  Total predicted clicks. If `use_llm=true` and `llm_calibrate=true`, this value is scaled by the LLM vote calibration multiplier derived from soul feedback.
+</ResponseField>
+
+<ResponseField name="conversions" type="float" required>
+  Total predicted conversions. Discounted for cross-platform overlap using the formula `conversions *= 1 - overlap * 0.55`, reflecting that roughly 55% of overlapping impressions are wasted incremental reach.
+</ResponseField>
+
+<ResponseField name="cost" type="float" required>
+  Total spend in CNY, equal to `total_budget` from the request.
+</ResponseField>
+
+<ResponseField name="revenue" type="float" required>
+  Predicted gross revenue in CNY. Discounted by the same cross-platform overlap factor as conversions.
+</ResponseField>
+
+<ResponseField name="ctr" type="float" required>
+  Click-through rate: `clicks / max(impressions, 1)`.
+</ResponseField>
+
+<ResponseField name="cvr" type="float" required>
+  Conversion rate: `conversions / max(clicks, 1)`.
+</ResponseField>
+
+<ResponseField name="roi" type="float" required>
+  Return on investment: `(revenue - cost) / max(cost, 1)`. A value of `1.5` means you earn 1.5 CNY per CNY spent above break-even.
+</ResponseField>
+
+<ResponseField name="impressions_p35" type="float">
+  P35 quantile band for impressions.
+</ResponseField>
+
+<ResponseField name="impressions_p65" type="float">
+  P65 quantile band for impressions.
+</ResponseField>
+
+<ResponseField name="clicks_p35" type="float">
+  P35 quantile band for clicks.
+</ResponseField>
+
+<ResponseField name="clicks_p65" type="float">
+  P65 quantile band for clicks.
+</ResponseField>
+
+<ResponseField name="conversions_p35" type="float">
+  P35 quantile band for conversions.
+</ResponseField>
+
+<ResponseField name="conversions_p65" type="float">
+  P65 quantile band for conversions.
+</ResponseField>
+
+<ResponseField name="revenue_p35" type="float">
+  P35 quantile band for revenue.
+</ResponseField>
+
+<ResponseField name="revenue_p65" type="float">
+  P65 quantile band for revenue.
+</ResponseField>
+
+<ResponseField name="roi_p35" type="float">
+  P35 quantile band for ROI.
+</ResponseField>
+
+<ResponseField name="roi_p65" type="float">
+  P65 quantile band for ROI.
+</ResponseField>
+
+### Example
+
+```json
+{
+  "total_kpis": {
+    "impressions": 412000.0,
+    "clicks": 8240.0,
+    "conversions": 494.0,
+    "cost": 50000.0,
+    "revenue": 148000.0,
+    "ctr": 0.02,
+    "cvr": 0.06,
+    "roi": 1.96,
+    "impressions_p35": 380000.0,
+    "impressions_p65": 445000.0,
+    "clicks_p35": 7400.0,
+    "clicks_p65": 9100.0,
+    "roi_p35": 1.72,
+    "roi_p65": 2.21
+  }
+}
+```
+
+## `per_platform` schema
+
+The same KPI structure as `total_kpis`, keyed by platform identifier. Each value is the slice of the aggregate attributable to that platform's budget allocation.
+
+<ResponseField name="per_platform" type="object" required>
+  Top-level key. Each child key is a platform identifier string (e.g. `"douyin"`, `"xhs"`, `"tiktok"`).
+
+  <Expandable title="platform object properties">
+    <ResponseField name="impressions" type="float">
+      Impressions on this platform.
+    </ResponseField>
+    <ResponseField name="clicks" type="float">
+      Clicks on this platform.
+    </ResponseField>
+    <ResponseField name="conversions" type="float">
+      Conversions on this platform.
+    </ResponseField>
+    <ResponseField name="cost" type="float">
+      Budget allocated to this platform: `total_budget * platform_alloc[platform]`.
+    </ResponseField>
+    <ResponseField name="revenue" type="float">
+      Revenue attributed to this platform.
+    </ResponseField>
+    <ResponseField name="ctr" type="float">
+      Platform-level click-through rate.
+    </ResponseField>
+    <ResponseField name="cvr" type="float">
+      Platform-level conversion rate.
+    </ResponseField>
+    <ResponseField name="roi" type="float">
+      Platform-level ROI.
+    </ResponseField>
+  </Expandable>
+</ResponseField>
+
+### Example
+
+```json
+{
+  "per_platform": {
+    "douyin": {
+      "impressions": 247200.0,
+      "clicks": 5440.0,
+      "conversions": 310.0,
+      "cost": 30000.0,
+      "revenue": 93000.0,
+      "ctr": 0.022,
+      "cvr": 0.057,
+      "roi": 2.1
+    },
+    "xhs": {
+      "impressions": 164800.0,
+      "clicks": 2800.0,
+      "conversions": 184.0,
+      "cost": 20000.0,
+      "revenue": 55000.0,
+      "ctr": 0.017,
+      "cvr": 0.066,
+      "roi": 1.75
+    }
+  }
+}
+```
+
+## `per_kol` schema
+
+KOL-level attribution. Uses the same field structure as `per_platform`. Keys are KOL identifier strings from the pool.
+
+<ResponseField name="per_kol" type="object">
+  Top-level key. Each child key is a KOL identifier string.
+
+  <Expandable title="KOL object properties">
+    <ResponseField name="impressions" type="float">
+      Impressions driven by this KOL's audience.
+    </ResponseField>
+    <ResponseField name="clicks" type="float">
+      Clicks attributed to this KOL.
+    </ResponseField>
+    <ResponseField name="conversions" type="float">
+      Conversions attributed to this KOL.
+    </ResponseField>
+    <ResponseField name="cost" type="float">
+      Estimated CPE-based cost for this KOL.
+    </ResponseField>
+    <ResponseField name="revenue" type="float">
+      Revenue attributed to this KOL.
+    </ResponseField>
+    <ResponseField name="roi" type="float">
+      KOL-level ROI.
+    </ResponseField>
+  </Expandable>
+</ResponseField>
+
+## `diffusion_curve` schema
+
+A 14-day daily forecast of impressions and engagement, generated by a parametric exponential-kernel Hawkes process. The Causal Neural Hawkes Process (Mei & Eisner NeurIPS 2017) is available as an opt-in upgrade via `/api/v2/diffusion/forecast?model=causal_neural_hawkes`.
+
+<ResponseField name="diffusion_id" type="string" required>
+  Unique identifier for this diffusion run, prefixed `diff_`.
+</ResponseField>
+
+<ResponseField name="diffusion_curve" type="float[]" required>
+  Array of daily reach values. Length equals `lifecycle_days` from the request (default 14, max 60). Index 0 is day 1 of the campaign.
+</ResponseField>
+
+<ResponseField name="peak_day" type="integer" required>
+  Day index (0-based) of the peak reach value.
+</ResponseField>
+
+<ResponseField name="peak_ugc_count" type="integer" required>
+  Peak daily reach value.
+</ResponseField>
+
+<ResponseField name="half_life_days" type="float">
+  Number of days after peak day for reach to drop to 50% of peak. Estimated by fitting an exponential decay to the post-peak tail. Null if the curve does not decay within the forecast window.
+</ResponseField>
+
+<ResponseField name="total_ugc_predicted" type="integer" required>
+  Sum of all values in `diffusion_curve`.
+</ResponseField>
+
+<ResponseField name="backtest_mape" type="float">
+  Mean absolute percentage error against held-out actuals, if available. Always `null` in the synthetic demo; populated in Enterprise Edition when real panel data is used.
+</ResponseField>
+
+<ResponseField name="run_timestamp" type="string" required>
+  ISO 8601 timestamp of when this diffusion run was computed.
+</ResponseField>
+
+### Example
+
+```json
+{
+  "diffusion_curve": {
+    "diffusion_id": "diff_3a9f12b4",
+    "diffusion_curve": [
+      41200, 58300, 62100, 55400, 47800,
+      39200, 31500, 25800, 20900, 16700,
+      13400, 10800, 8600, 6900
+    ],
+    "peak_day": 2,
+    "peak_ugc_count": 62100,
+    "half_life_days": 4.7,
+    "total_ugc_predicted": 438700,
+    "backtest_mape": null,
+    "run_timestamp": "2026-04-22T09:15:43"
+  }
+}
+```

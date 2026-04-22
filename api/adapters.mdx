@@ -1,0 +1,300 @@
+---
+title: "Adapter API — per-platform simulation endpoints"
+description: "GET /api/adapters lists platforms. POST /api/adapters/{platform_id}/simulate_impression simulates a campaign impression and returns KPI breakdown factors."
+---
+
+The Adapter API exposes the platform adapter layer directly, letting you call impression simulation for any supported platform without going through the full prediction pipeline. This is useful for testing adapter configuration, validating CPM and retention curves, or benchmarking individual platform delivery characteristics in isolation.
+
+The adapter registry is built lazily on first request. XHS runs through the legacy `PlatformWorldModel` inside `/api/predict` and appears in the listing as a `v1` entry; the four MVP adapters (TikTok, Douyin, Instagram, YouTube Shorts) are exposed here under the `mvp` status label.
+
+## Endpoints at a glance
+
+| Method | Path | Description |
+|--------|------|-------------|
+| `GET` | `/api/adapters` | List all registered platform adapters |
+| `POST` | `/api/adapters/{platform_id}/simulate_impression` | Run a platform-specific aggregate impression simulation |
+| `POST` | `/api/adapters/tiktok/simulate_impression_agents` | TikTok agent-level FYP impression delivery (requires attached Population) |
+
+---
+
+## GET /api/adapters
+
+Returns the list of all registered platform adapters with their configuration metadata and status labels.
+
+```bash
+curl http://localhost:8001/api/adapters
+```
+
+### Response
+
+<ResponseField name="platforms" type="object[]">
+  Array of adapter entries.
+
+  <Expandable title="entry fields">
+    <ResponseField name="platform_id" type="string">
+      Platform identifier key used in `/api/adapters/{platform_id}/...` paths. One of: `tiktok`, `douyin`, `instagram`, `youtube_shorts`, `xhs`.
+    </ResponseField>
+    <ResponseField name="adapter_class" type="string">
+      Class name of the adapter implementation (e.g. `TikTokAdapter`, `DouyinAdapter`, `PlatformWorldModel (legacy)` for XHS).
+    </ResponseField>
+    <ResponseField name="status" type="string">
+      Readiness label. `"v1"` for the XHS production path; `"mvp"` for the synthetic-data-backed MVP adapters.
+    </ResponseField>
+    <ResponseField name="data_provider" type="string">
+      Name of the bound DataProvider class, or `null` if no provider is attached. XHS reports `"synthetic / CSV / JSON / OpenAPI"`.
+    </ResponseField>
+    <ResponseField name="config" type="object">
+      Platform-specific calibration constants.
+
+      <Expandable title="config fields">
+        <ResponseField name="config.cpm_usd" type="number">Effective CPM in USD.</ResponseField>
+        <ResponseField name="config.base_ctr" type="number">Baseline click-through rate for an in-feed ad impression.</ResponseField>
+        <ResponseField name="config.base_cvr" type="number">Baseline conversion rate on a click.</ResponseField>
+        <ResponseField name="config.duration_half_sec" type="number">Duration at which retention halves (platform-specific decay curve parameter).</ResponseField>
+      </Expandable>
+    </ResponseField>
+  </Expandable>
+</ResponseField>
+
+<ResponseField name="total" type="integer">
+  Total number of registered adapters, including the XHS legacy entry.
+</ResponseField>
+
+**Example response:**
+
+```json
+{
+  "platforms": [
+    {
+      "platform_id": "tiktok",
+      "adapter_class": "TikTokAdapter",
+      "status": "mvp",
+      "data_provider": null,
+      "config": {
+        "cpm_usd": 5.8,
+        "base_ctr": 0.018,
+        "base_cvr": 0.011,
+        "duration_half_sec": 42.0
+      }
+    },
+    {
+      "platform_id": "douyin",
+      "adapter_class": "DouyinAdapter",
+      "status": "mvp",
+      "data_provider": null,
+      "config": { "cpm_usd": 4.9, "base_ctr": 0.021, "base_cvr": 0.013, "duration_half_sec": 38.0 }
+    },
+    {
+      "platform_id": "xhs",
+      "adapter_class": "PlatformWorldModel (legacy)",
+      "status": "v1",
+      "data_provider": "synthetic / CSV / JSON / OpenAPI",
+      "config": { "note": "legacy pipeline · runs inside /api/predict" }
+    }
+  ],
+  "total": 5
+}
+```
+
+---
+
+## POST /api/adapters/{platform_id}/simulate_impression
+
+Runs a single aggregate impression simulation for the specified platform. This calls the adapter's `simulate_impression` method directly — no agent-level draw, no SCM evaluation, no soul personas. The result reflects the platform's delivery curve applied to the given creative and budget inputs.
+
+<Warning>
+  The `xhs` platform ID is not available through this endpoint — XHS runs through the legacy `PlatformWorldModel` inside `/api/predict`. Calling `/api/adapters/xhs/simulate_impression` returns a `404`. Use `POST /api/predict` with `platform_alloc: {"xhs": 1.0}` instead.
+</Warning>
+
+### Path parameters
+
+<ParamField path="platform_id" type="string" required>
+  Platform adapter to call. One of: `tiktok`, `douyin`, `instagram`, `youtube_shorts`.
+</ParamField>
+
+### Request body
+
+<ParamField body="caption" type="string" default="demo creative">
+  Creative caption text. Used for duration-retention scaling on platforms with content-sensitivity heuristics.
+</ParamField>
+
+<ParamField body="duration_sec" type="number" default="15.0">
+  Video duration in seconds. Each adapter applies a platform-specific retention decay curve:
+  - TikTok: `duration_half_sec = 42 s`, `duration_peak_sec = 24 s`
+  - Douyin: similar short-form decay, tuned to domestic viewing patterns
+  - Instagram Reels / YouTube Shorts: adapter-specific curves
+</ParamField>
+
+<ParamField body="budget" type="number" default="50000.0">
+  Campaign budget in CNY for which to compute delivery. Hill saturation and frequency-fatigue curves are applied relative to `reference_budget`.
+</ParamField>
+
+<ParamField body="reference_budget" type="number" default="50000.0">
+  Reference budget used to anchor the Hill saturation curve. The effective impression ratio is computed as `budget / reference_budget` and passed through `apply_budget_curves`. Setting `reference_budget` equal to `budget` gives a baseline delivery estimate at full spend.
+</ParamField>
+
+### Response (ImpressionResult)
+
+<ResponseField name="platform_id" type="string">
+  Echo of the requested platform identifier.
+</ResponseField>
+
+<ResponseField name="impressions" type="number">
+  Estimated total impressions after applying the budget curve and duration-retention factor.
+</ResponseField>
+
+<ResponseField name="clicks" type="number">
+  Estimated clicks, derived from `impressions × base_ctr × ctr_decay`.
+</ResponseField>
+
+<ResponseField name="conversions" type="number">
+  Estimated conversions, derived from `clicks × base_cvr × cvr_decay`.
+</ResponseField>
+
+<ResponseField name="factors" type="object">
+  Intermediate traceability values.
+
+  <Expandable title="factors fields">
+    <ResponseField name="factors.cpm_usd" type="number">Platform CPM in USD used for the impression estimate.</ResponseField>
+    <ResponseField name="factors.duration_retention" type="number">Retention multiplier applied based on `duration_sec` (clamped to 0.35–1.15).</ResponseField>
+    <ResponseField name="factors.effective_impr_ratio" type="number">Hill-saturation output: effective impression fraction at this budget-to-reference ratio.</ResponseField>
+    <ResponseField name="factors.ctr_decay" type="number">Frequency-fatigue multiplier applied to CTR.</ResponseField>
+    <ResponseField name="factors.cvr_decay" type="number">Frequency-fatigue multiplier applied to CVR.</ResponseField>
+    <ResponseField name="factors.cold_start_days" type="number">Platform cold-start window in days before the algorithm exits the small-audience exploration phase.</ResponseField>
+  </Expandable>
+</ResponseField>
+
+---
+
+## TikTok-specific: agent-level simulation
+
+The TikTok adapter implements two additional simulation paths beyond the aggregate `simulate_impression` method. These are exposed via the `TikTokAdapter` class methods and can be called when the adapter has an attached `Population`.
+
+<Note>
+  The agent-level and FYP RL paths on TikTok are not currently exposed as standalone HTTP endpoints in the OSS router. They are called internally by `/api/predict` when `enable_recsys_rl=true`. The adapter methods are documented here for reference when building custom integrations or calling the adapter directly in Python.
+</Note>
+
+### simulate_impression_agents
+
+Per-agent impression delivery under FYP scoring. Unlike the aggregate path, this method runs the TikTok world model over the full population and returns an `ImpressionResult` with per-agent weights — the same shape used by the counterfactual evaluation pipeline.
+
+```python
+from oransim.platforms.tiktok.adapter import TikTokAdapter
+from oransim.data.population import Population
+
+pop = Population.load(...)
+adapter = TikTokAdapter(population=pop)
+
+result = adapter.simulate_impression_agents(
+    creative=creative,
+    budget_cny=80_000,
+    kol=kol,
+    rng_seed=42,
+)
+print(result.total_impressions)
+print(result.agent_idx[:10])  # agent indices reached
+```
+
+### simulate_fyp_rl
+
+Runs the full FYP cold-start → breakout loop via the `TikTokRecSysRLSimulator`. Returns a `RecSysRLReport` with the same structure as the XHS RL report so `rl_report_to_dict` can serialise it platform-agnostically.
+
+```python
+report = adapter.simulate_fyp_rl(
+    creative=creative,
+    total_budget=80_000,
+    kol=kol,
+    n_rounds=6,
+    breakout_threshold=0.028,
+    seed=0,
+)
+```
+
+Enable this path in the full prediction pipeline via `enable_recsys_rl=true` on `POST /api/predict`.
+
+---
+
+## Platform reference
+
+| Platform | `platform_id` | CPM (USD) | Base CTR | Base CVR | Duration half-life |
+|---|---|---|---|---|---|
+| TikTok | `tiktok` | 5.80 | 1.8% | 1.1% | 42 s |
+| Douyin | `douyin` | — | — | — | — |
+| Instagram Reels | `instagram` | — | — | — | — |
+| YouTube Shorts | `youtube_shorts` | — | — | — | — |
+| XHS (legacy) | `xhs` (via `/api/predict`) | — | — | — | 1.0 day cold-start |
+
+<Note>
+  Douyin, Instagram, and YouTube Shorts adapter configurations ship as platform-differentiated variants over the shared `PlatformAdapter` interface. See `backend/oransim/platforms/{platform}/adapter.py` for the exact calibration values per platform.
+</Note>
+
+---
+
+## Code examples
+
+<CodeGroup>
+
+```bash cURL
+# List all adapters
+curl http://localhost:8001/api/adapters
+
+# Simulate TikTok impression for a 22-second creative at ¥80k
+curl -s -X POST http://localhost:8001/api/adapters/tiktok/simulate_impression \
+  -H "Content-Type: application/json" \
+  -d '{
+    "caption": "春季美妆新品 · 超燃测评",
+    "duration_sec": 22,
+    "budget": 80000,
+    "reference_budget": 50000
+  }'
+
+# Simulate Douyin impression
+curl -s -X POST http://localhost:8001/api/adapters/douyin/simulate_impression \
+  -H "Content-Type: application/json" \
+  -d '{
+    "caption": "限时折扣 · 抖音专属优惠",
+    "duration_sec": 18,
+    "budget": 60000,
+    "reference_budget": 50000
+  }'
+```
+
+```python Python
+import httpx
+
+BASE = "http://localhost:8001"
+
+# List adapters
+adapters = httpx.get(f"{BASE}/api/adapters").json()
+for p in adapters["platforms"]:
+    print(p["platform_id"], "→", p["status"], p["config"])
+
+# Simulate TikTok impression
+resp = httpx.post(
+    f"{BASE}/api/adapters/tiktok/simulate_impression",
+    json={
+        "caption": "春季美妆新品 · 超燃测评",
+        "duration_sec": 22,
+        "budget": 80_000,
+        "reference_budget": 50_000,
+    },
+)
+resp.raise_for_status()
+result = resp.json()
+
+print(f"Impressions: {result['impressions']:,.0f}")
+print(f"Clicks:      {result['clicks']:,.0f}")
+print(f"CTR decay:   {result['factors']['ctr_decay']:.3f}")
+print(f"Duration retention: {result['factors']['duration_retention']:.3f}")
+
+# Compare across platforms
+platforms = ["tiktok", "douyin", "instagram", "youtube_shorts"]
+payload = {"caption": "618大促", "duration_sec": 20, "budget": 50_000}
+
+for pid in platforms:
+    r = httpx.post(f"{BASE}/api/adapters/{pid}/simulate_impression", json=payload)
+    d = r.json()
+    print(f"{pid:20s} impressions={d['impressions']:>10,.0f}  clicks={d['clicks']:>8,.0f}")
+```
+
+</CodeGroup>

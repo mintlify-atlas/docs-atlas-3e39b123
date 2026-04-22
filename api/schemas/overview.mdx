@@ -1,0 +1,93 @@
+---
+title: "Output schemas: all 14–19 prediction response fields"
+description: "POST /api/predict returns up to 19 schemas covering KPIs, per-platform breakdowns, counterfactuals, CATE, soul feedback, group chat, and an audit trace."
+---
+
+A single `POST /api/predict` call returns a structured JSON payload containing between 14 and 19 schemas. The baseline set of 14 schemas is always present. The five optional schemas (`group_chat`, `discourse`, `brand_memory`, `mediator_impact`, and `benchmark`) are enabled by feature flags in the request body.
+
+Each schema is a self-contained object keyed at the top level of the response. The table below lists all 19 schemas, their availability, and a brief description.
+
+## Schema index
+
+| # | Schema key | Always returned | Description |
+|---|---|---|---|
+| 1 | `total_kpis` | Yes | Aggregate impressions, clicks, conversions, cost, revenue, CTR, CVR, and ROI with P35/P50/P65 quantile bands |
+| 2 | `per_platform` | Yes | The same KPI structure broken down by platform adapter (douyin, xhs, tiktok, etc.) |
+| 3 | `per_kol` | Yes | KOL-level attribution of impressions, clicks, and revenue |
+| 4 | `diffusion_curve` | Yes | 14-day daily impression and engagement forecast using a parametric Hawkes process |
+| 5 | `cate` | Yes | Conditional Average Treatment Effect across agent demographic segments (age, gender, city tier, income, education) |
+| 6 | `counterfactual` | Yes | "What if" branching: original KPIs vs. KPIs under an alternative creative, budget, or KOL intervention, plus delta fields |
+| 7 | `soul_feedback` | Yes | Up to `n_souls` LLM persona reactions — per-persona `will_click`, `reason`, `comment`, `feel`, and `purchase_intent_7d` |
+| 8 | `group_chat` | When `enable_groupchat=true` | Simulated multi-turn group conversation dynamics, including consensus, polarization, and `second_wave_impact` |
+| 9 | `discourse` | When `enable_discourse=true` | Second-wave mediator impact estimated from parallel LLM comment simulation |
+| 10 | `final_report` | Yes | LLM-generated or template-generated executive summary in Markdown |
+| 11 | `verdict` | Yes | Top-line recommendation: a short Chinese-language conclusion with a suggested action |
+| 12 | `kol_optimizer` | Yes | Optimal KOL mix selected by integer-linear programming given the total budget and target niches |
+| 13 | `kol_content_match` | Yes | Creative × KOL compatibility scoring across the pool, ranked by niche match, tier fit, and text overlap |
+| 14 | `tag_lift` | Yes | Incremental Lift(tag, niche) from the synthetic notes corpus — which tags over-index in the target niche |
+| 15 | `mediator_impact` | When discourse or group_chat is enabled | Path analysis estimating how discourse and group chat sentiment propagate through the causal graph to funnel metrics |
+| 16 | `brand_memory` | When `enable_brand_memory=true` | Longitudinal brand preference updates over a configurable window (default 90 days) using Ebbinghaus-decay attitude dynamics |
+| 17 | `sandbox_snapshot` | Yes | Serialized session state for undo/redo and sandbox replay via `POST /api/sandbox/*` |
+| 18 | `audit_trace` | Yes | Explainability payload: which agents fired, which causal paths were activated, and node-level weight contributions |
+| 19 | `benchmark` | When benchmark data is available | Performance comparison against the OrancBench evaluation corpus |
+
+## Feature flags
+
+The five conditional schemas are gated by fields on the `PredictRequest` body:
+
+```json
+{
+  "enable_groupchat": true,
+  "groupchat_n_agents": 12,
+  "groupchat_n_rounds": 4,
+  "enable_discourse": true,
+  "discourse_n_comments": 15,
+  "enable_brand_memory": true,
+  "brand_memory_days": 90
+}
+```
+
+<Note>
+Enabling `group_chat` or `discourse` with `use_llm=true` incurs real LLM API costs. Both modules fall back to deterministic template mocks when `LLM_MODE=mock` or no API key is present.
+</Note>
+
+## Schema groups
+
+### KPI and performance schemas
+
+The core numerical outputs. Always returned regardless of feature flags.
+
+- [`total_kpis`](/api/schemas/kpis) — top-level aggregate KPIs with quantile bands
+- [`per_platform`](/api/schemas/kpis) — same structure, keyed by platform identifier
+- [`per_kol`](/api/schemas/kpis) — same structure, keyed by KOL identifier
+- [`diffusion_curve`](/api/schemas/kpis) — 14-day daily impression and engagement arrays
+
+### Causal inference schemas
+
+Schemas produced by the Pearl three-step counterfactual engine and the CATE estimator.
+
+- [`counterfactual`](/api/schemas/counterfactual) — factual vs. counterfactual KPI delta under a `do()` intervention
+- [`cate`](/api/schemas/counterfactual) — heterogeneous treatment effects across demographic segments
+- [`audit_trace`](/api/schemas/counterfactual) — which agents, paths, and weights drove the prediction
+
+### Agent and social schemas
+
+Outputs from the soul agent pool, group chat, and discourse modules.
+
+- [`soul_feedback`](/api/schemas/soul-feedback) — per-persona qualitative reactions
+- [`group_chat`](/api/schemas/soul-feedback) — multi-turn group polarization dynamics
+- [`discourse`](/api/schemas/soul-feedback) — parallel comment sentiment and second-wave impact
+- [`mediator_impact`](/api/schemas/soul-feedback) — causal path from discourse to funnel
+
+### Strategy and report schemas
+
+Higher-level outputs assembled from the numeric and agent outputs above.
+
+- `final_report` — full LLM-written or template-assembled Markdown report
+- `verdict` — two-to-four sentence top-line recommendation
+- `kol_optimizer` — integer-programming KOL portfolio selection
+- `kol_content_match` — creative × KOL compatibility ranking
+- `tag_lift` — tag Lift scores for the target niche
+- `brand_memory` — 90-day brand attitude trajectory
+- `sandbox_snapshot` — serialized state for replay and undo
+- `benchmark` — OrancBench comparison metrics

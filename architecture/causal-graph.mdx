@@ -1,0 +1,161 @@
+---
+title: "64-node causal graph and SCM"
+description: "The Oransim SCM has 64 nodes and 117 edges spanning the marketing funnel, with discourse mediators, information cascades, and cyclic feedback loops."
+---
+
+Oransim's causal engine is built around a hand-designed structural causal model (SCM) covering the full marketing funnel — from impression distribution through brand awareness, consideration, conversion, repeat purchase, and back to brand equity. The graph was authored by domain experts and encodes real marketing physics, not a statistical artifact. Every prediction the engine emits is traceable back through this graph.
+
+## What the graph represents
+
+The 64 nodes span 8 layers of the marketing causal chain:
+
+| Layer | Label | Role |
+|---|---|---|
+| L1 | 宏观/外生 | Exogenous macro inputs — GDP, weather, seasonality, competitor actions, regulatory state |
+| L2 | 品牌存量 | Brand stock latent variables — awareness, recall, favor, aversion, equity |
+| L3 | 投放决策 | Intervenable decision nodes — budget, platform allocation, KOL choice, creative, bid strategy |
+| L4 | 算法分发 | Platform distribution mediators — eCPM bid, impression distribution, recsys amplification |
+| L5 | 用户状态 | Per-agent user state — attention, fatigue, mood, comprehension, prior belief |
+| L6 | 群体话语 | Discourse and social mediators — comment sentiment, group consensus, peer influence, viral score |
+| L7 | 漏斗 | Funnel outcomes — ad recall, click, engagement, brand search lift, site visit, conversion, repurchase |
+| L8 | 产出 | Business outcomes — direct revenue, attributed revenue, brand lift, LTV, ROAS, ROI |
+
+The 117 edges encode causal direction. After deduplication (some helpers double-add edges), the exact count is computed at import time via `list({(s, t) for s, t in EDGES})`.
+
+## Feedback loops
+
+The graph intentionally includes long-term feedback loops that reflect real marketing physics:
+
+- `repurchase → brand_equity` — repeat purchasers accumulate brand asset value
+- `brand_equity → ecpm_bid` — stronger brand equity lowers effective CPM (better auction position)
+- `ecpm_bid → impression_dist` — bid level drives next-cycle impression distribution
+- `brand_lift_aware → brand_awareness` — measured awareness lift feeds back into the brand stock
+- `brand_lift_favor → brand_favor` — favorability measurements update the latent favorability node
+- `engagement → brand_favor` — content engagement lifts long-term brand favorability
+
+<Warning>
+Strict Pearl-style abduction on a cyclic graph is undefined. Oransim uses the cyclic-SCM generalization from Bongers et al. 2021 ([arXiv:1611.06221](https://arxiv.org/abs/1611.06221)), treating the feedback SCC as a fixed-point solve rather than a topological forward pass. See the [fixed-point solve section](#cyclic-scm-handling-fixed-point-solve) below.
+</Warning>
+
+## Strongly connected component
+
+The shipped graph has exactly one non-singleton SCC — a 25-node feedback loop containing the long-term brand↔funnel cycle. You can inspect it programmatically:
+
+```python
+from oransim.causal.scm import get_feedback_scc
+
+scc = get_feedback_scc()
+print(f"SCC size: {len(scc)} nodes")
+print(sorted(scc))
+```
+
+<Note>
+`networkx` is required for SCC extraction. Install it via `pip install 'oransim[dev]'` or `pip install networkx`.
+</Note>
+
+## The 3-step Pearl evaluation
+
+Counterfactual predictions use the standard Pearl 3-step procedure, adapted for the cyclic SCM:
+
+<Steps>
+  <Step title="Abduction">
+    Freeze the noise. At the agent layer, sampled noise `u_i` from the baseline run is reused. At the graph layer, per-node residuals are frozen. This is the "update the prior on exogenous variables given observed outcomes" step.
+  </Step>
+  <Step title="Action">
+    Apply the `do()` intervention. The supported intervenable nodes are listed in the `/api/dag` response's `intervenable: true` set. Applying `do(X=x)` sets node `X` to value `x` and severs its incoming edges (Pearl's truncated factorization rule).
+  </Step>
+  <Step title="Prediction">
+    Run the structural equations forward. For the acyclic portion of the graph, topological sort determines evaluation order. For the feedback SCC, the fixed-point solve is used (see below). Empirically, 2–3 Banach iterations converge on the shipped graph.
+  </Step>
+</Steps>
+
+## Intervenable nodes
+
+The L3 decision layer nodes are all intervenable. You can query the full list at runtime:
+
+```bash
+curl http://localhost:8001/api/graph/inspect
+```
+
+The response includes an `intervenable` list with all node names where `intervenable: true`. The L3 nodes are:
+
+```text
+total_budget, platform_alloc, audience_pkg, kol_choice,
+creative_caption, creative_visual, creative_audio,
+bid_strategy, frequency_cap, pacing, daypart_alloc, ab_variants
+```
+
+## Inspecting the graph via Python
+
+```python
+from oransim.causal.scm import dag_dict, dag_dict_unrolled
+
+# Get the full graph with all metadata
+graph = dag_dict()
+print(f"Nodes: {graph['n_nodes']}")   # 64
+print(f"Edges: {graph['n_edges']}")   # 117
+print(f"Intervenable: {graph['stats']['intervenable_count']}")
+
+# Each node entry includes:
+# name, label_zh, layer, layer_label, category,
+# intervenable, time_varying, computed_by, color
+for node in graph["nodes"][:3]:
+    print(node)
+
+# Intervenable node names
+print(graph["intervenable"])
+```
+
+## Time-unrolled DAG projection
+
+The cyclic graph can be projected into a strict DAG by unrolling across time steps. Each original node `N` becomes copies `N_t0`, `N_t1`, ..., `N_t{K-1}`. Non-feedback edges replicate within each time slice; feedback edges cross to the next slice.
+
+At `n_steps=2`, the 64 nodes and 117 edges (cyclic) unroll to 128 nodes and 220 edges (strict DAG). Feedback edges are detected automatically via DFS back-edge analysis.
+
+```python
+from oransim.causal.scm import dag_dict, dag_dict_unrolled
+
+graph = dag_dict()
+unrolled = dag_dict_unrolled(n_steps=2)
+
+print(f"Original: {graph['n_nodes']} nodes, {graph['n_edges']} edges")
+print(f"Unrolled: {unrolled['n_nodes']} nodes, {unrolled['n_edges']} edges")
+print(f"Feedback edges detected: {unrolled['stats']['n_feedback_edges']}")
+print(f"Feedback edges: {unrolled['feedback_edges']}")
+```
+
+The unrolled view is consumed by downstream modules requiring strict acyclicity — notably the `CausalDAG-Transformer` attention mask in `CausalTransformerWorldModel.set_dag_from_edges()`. The cyclic native graph + SCC condensation remains the default for the shipped Transformer's 7-token input layout.
+
+<Info>
+Interventions in the unrolled graph are applied at `t=0` only — `intervenable: true` is set only for `N_t0` nodes in the unrolled output.
+</Info>
+
+## Cyclic SCM handling: fixed-point solve
+
+For the feedback SCC, Oransim uses the Bongers 2021 §5 linear structural system approach. The SCC forms a linear system `x = M x + b` whose equilibrium `x* = (I - M)^(-1) b` is the result of the `do()` intervention.
+
+```python
+from oransim.causal.scm import equilibrium_under_do
+
+# Apply do(total_budget=200000) and solve for the feedback SCC equilibrium
+result = equilibrium_under_do(
+    intervention={"total_budget": 200000.0},
+    method="linear_closed_form",   # or "banach" for non-linear SCMs
+)
+
+print(f"Converged: {result['converged']}")
+print(f"Spectral radius: {result['spectral_radius']:.3f}")  # must be < 1
+print(f"SCC size: {result['scc_size']}")
+print(result["equilibrium"])  # node_name → equilibrium value
+```
+
+The default per-edge weights are scaled so the spectral radius ρ ≈ 0.7 — well within the contractive regime required for Banach iteration to converge. Enterprise Edition supports calibrated weights from real campaign data.
+
+<AccordionGroup>
+  <Accordion title="How do() truncation is applied inside the SCC">
+    When a node in the intervention dict is also a member of the feedback SCC, its row in the adjacency matrix `M` is zeroed (in-edges severed, per Pearl's truncated factorization rule) and its value is forced via the `b` vector. The system then solves for the equilibrium of the remaining unclamped SCC nodes conditioned on the clamped values.
+  </Accordion>
+  <Accordion title="Why the cyclic graph is kept as the default">
+    The 25-node feedback SCC captures real marketing dynamics that a DAG cannot represent without either dropping feedback or duplicating nodes across many time slices. Keeping the cyclic graph as the native representation keeps the node count small, matches the shipped Transformer's 7-token input layout, and produces more interpretable audit traces. The unrolled DAG is available as an acyclic alternative for modules that require strict DAG ancestry.
+  </Accordion>
+</AccordionGroup>

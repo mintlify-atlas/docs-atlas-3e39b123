@@ -1,0 +1,120 @@
+{
+  "projectType": "ai-ml",
+  "projectName": "Oransim",
+  "projectDescription": "An open-source causal digital twin engine for marketing that predicts campaign ROI, counterfactuals, and KOL performance before spending a dollar.",
+  "theme": "luma",
+  "primaryColor": "#040404",
+  "lightColor": null,
+  "darkColor": null,
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "quickstart",
+              "concepts"
+            ]
+          },
+          {
+            "group": "Architecture",
+            "pages": [
+              "architecture/overview",
+              "architecture/causal-graph",
+              "architecture/world-model",
+              "architecture/agent-population",
+              "architecture/diffusion"
+            ]
+          },
+          {
+            "group": "Guides",
+            "pages": [
+              "guides/configuration",
+              "guides/llm-providers",
+              "guides/running-predictions",
+              "guides/counterfactuals",
+              "guides/deployment"
+            ]
+          },
+          {
+            "group": "Platform Adapters",
+            "pages": [
+              "platforms/overview",
+              "platforms/xhs",
+              "platforms/tiktok",
+              "platforms/writing-an-adapter"
+            ]
+          },
+          {
+            "group": "Enterprise & Contributing",
+            "pages": [
+              "enterprise",
+              "benchmarks",
+              "contributing"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "API Reference",
+        "groups": [
+          {
+            "group": "Core Endpoints",
+            "pages": [
+              "api/predict",
+              "api/sandbox",
+              "api/adapters",
+              "api/v2"
+            ]
+          },
+          {
+            "group": "Output Schemas",
+            "pages": [
+              "api/schemas/overview",
+              "api/schemas/kpis",
+              "api/schemas/counterfactual",
+              "api/schemas/soul-feedback"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "64-node structural causal model (SCM) with Pearl do()-operator for counterfactual reasoning",
+    "Per-arm counterfactual heads (TARNet / Dragonnet) with P35/P50/P65 confidence bands",
+    "LLM-backed soul agent personas evaluating campaign creatives",
+    "14-day Causal Neural Hawkes Process diffusion forecasting",
+    "5 platform adapters: XHS, TikTok, Douyin, Instagram Reels, YouTube Shorts",
+    "LightGBM quantile world model baseline with pluggable Causal Transformer research stack",
+    "Incremental sandbox for iterative 'what-if' scenario recomputation",
+    "19 output schemas covering KPIs, CATE, group chat, discourse, brand memory, and audit trace"
+  ],
+  "publicApiSurface": [
+    "POST /api/predict",
+    "POST /api/predict_v1",
+    "POST /api/predict_v1/intervene",
+    "GET /api/dag",
+    "GET /api/platforms",
+    "POST /api/adapters/{platform}/simulate_impression",
+    "GET /api/adapters",
+    "POST /api/sandbox/create",
+    "POST /api/sandbox/{session_id}/edit",
+    "GET /api/sandbox/{session_id}/snapshot",
+    "POST /api/v2/world_model/predict",
+    "POST /api/v2/diffusion/forecast",
+    "GET /api/graph/inspect",
+    "WS /ws/predict",
+    "oransim.world_model.get_world_model()",
+    "oransim.world_model.CausalTransformerWorldModel",
+    "oransim.world_model.CausalTransformerWMConfig",
+    "oransim.diffusion.get_diffusion_model()",
+    "oransim.diffusion.CausalNeuralHawkesProcess",
+    "oransim.causal.scm.dag_dict()",
+    "oransim.causal.scm.dag_dict_unrolled(n_steps)",
+    "oransim.platforms.base.PlatformAdapter"
+  ]
+}

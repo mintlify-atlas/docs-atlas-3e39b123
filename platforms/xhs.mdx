@@ -1,0 +1,220 @@
+---
+title: "XHS (小红书 / RedNote) platform adapter"
+description: "The XHS adapter is Oransim's v1 reference implementation supporting CSV, JSON, OpenAPI, and Synthetic data providers for Chinese social media marketing."
+---
+
+The XHS adapter is the canonical v1 reference implementation in Oransim. Every other platform adapter is modelled on its structure. It is the only adapter that ships a trained LightGBM quantile pkl in the OSS release, and the only one with all four data provider paths (Synthetic, CSV, JSON, OpenAPI) wired. The OSS demo corpus includes 21k synthetic notes and 3k KOLs that exercise the full pipeline without any external data access.
+
+## Supported data providers
+
+| Provider | Description |
+|---|---|
+| `SyntheticProvider` | Deterministic fake KOLs and notes; default for tests and local dev |
+| `CSVProvider` | Load from a user-exported CSV file |
+| `JSONProvider` | Load from local JSON dumps (`data/synthetic/`) |
+| `OpenAPIProvider` | Connect to any REST API with an OpenAPI 3.0 spec + field mapping |
+
+The XHS providers live in `backend/oransim/platforms/xhs/providers/`. Swapping between them requires no changes to the adapter or world model — the provider is bound at construction time.
+
+## Canonical schema types
+
+The XHS adapter, like all adapters, consumes and produces the canonical Pydantic types defined in `backend/oransim/data/schema/canonical.py` (schema version `1.1`).
+
+<AccordionGroup>
+  <Accordion title="CanonicalKOL">
+    Unified KOL representation across platforms. Required fields:
+
+    ```python
+    class CanonicalKOL(BaseModel):
+        kol_id: str
+        nickname: str
+        platform: str          # "xhs"
+        niche: str             # beauty | fashion | food | ...
+        tier: str              # nano | micro | mid | macro | mega
+        fan_count: int
+        avg_engagement_rate: float
+        region: str | None = None
+
+        # Optional enrichments
+        joined_year: int | None = None
+        verified: bool | None = None
+        average_views_per_post: float | None = None
+        avg_posting_interval_days: float | None = None
+        fan_profile: CanonicalFanProfile | None = None
+        custom_metadata: dict[str, str] = {}
+        schema_version: str = "1.1"
+    ```
+  </Accordion>
+  <Accordion title="CanonicalNote">
+    Unified post representation. XHS notes may be image, video, or text-only.
+
+    ```python
+    class CanonicalNote(BaseModel):
+        note_id: str
+        kol_id: str
+        platform: str          # "xhs"
+        niche: str
+        text: str = ""
+        text_language: str = "zh"
+        media_types: list[str] = []   # ["image", "video", "text"]
+        duration_sec: float | None = None
+        tags: list[str] = []
+        metrics: CanonicalNoteMetrics = CanonicalNoteMetrics()
+        publish_day: int | None = None
+        publish_hour_of_day: int | None = None
+        custom_metadata: dict[str, str] = {}
+        schema_version: str = "1.1"
+    ```
+  </Accordion>
+  <Accordion title="CanonicalFanProfile">
+    Aggregate fan-demographic distribution for a KOL or niche. All fields are
+    lists of bucket weights summing to ~1.0.
+
+    ```python
+    class CanonicalFanProfile(BaseModel):
+        # Age: 14-17, 18-24, 25-34, 35-44, 45-54, 55-64, 65+
+        age_dist: list[float] = []
+        age_bands: list[str] = ["14-17", "18-24", "25-34", "35-44", "45-54", "55-64", "65+"]
+        # Gender share: [female, male]
+        gender_dist: list[float] = []
+        # Region share — [CN-East, CN-South, CN-North, CN-West, CN-Central] for XHS
+        region_dist: list[float] = []
+        region_labels: list[str] = []
+        income_dist: list[float] | None = None
+        niche_affinity: dict[str, float] = {}
+        source: str = "unknown"
+        schema_version: str = "1.1"
+    ```
+  </Accordion>
+</AccordionGroup>
+
+## XHS platform priors
+
+XHS (小红书) is a content-first discovery platform with a predominantly female, tier-1/2 city audience. The platform priors in `backend/oransim/data/platforms.py` reflect this:
+
+| Prior | Value | Source |
+|---|---|---|
+| CPM (CNY) | ¥48.0 per 1,000 impressions | Calibrated from platform data |
+| Conversion cost | ¥3.2 per action | |
+| Cold-start window | 1.2 days | Longer than FYP platforms |
+| Algorithm diversity | 0.65 | Lower = more targeted, less exploratory |
+| `female_boost` | 1.33 | QuestMobile 2024: 女 65% → 65/48.7 ≈ 1.33 |
+| `male_boost` | 0.68 | |
+| `tier1_boost` | 1.8 (capped) | tier1+2 55.4% → 55.4/24 ≈ 2.31, cap 1.8 |
+| `tier3_boost` | 0.6 | |
+| `young_boost` | 1.4 | 15-44 ≈ 73% → 73/52 ≈ 1.4 |
+| `senior_boost` | 0.6 | |
+
+<Note>
+  XHS priors have a higher CPM and longer cold-start than TikTok because content
+  discovery on XHS is driven by search and editorial curation rather than pure
+  FYP algorithmic exploration. The lower `algo_diversity` (0.65) reflects this.
+</Note>
+
+## The XHS PRS (Platform Recommender Surrogate)
+
+The XHS PRS is a LightGBM model trained on synthetic XHS data that predicts per-note engagement given a creative and author context. It lives in `backend/oransim/platforms/xhs/prs.py` as the `XHSPRS` class.
+
+**What it predicts:** given a note, the PRS returns `{exp, read, like, coll, comm}` — exposure, reads, likes, collects, and comments. The v2.5-quantile version returns P10/P50/P90 for each target.
+
+**Model selection priority** (highest wins):
+
+```
+v2.5-quantile  →  data/models/xhs_world_model_v25_quantile.pkl
+v2-pca         →  data/models/xhs_world_model_v2_pca.pkl
+v2             →  data/models/xhs_world_model_v2.pkl
+v1             →  data/models/xhs_world_model.pkl
+```
+
+**Input features** (v2.5-quantile path):
+
+```python
+prs.predict(
+    caption_emb: np.ndarray,       # text embedding of post title/caption
+    author_fans: int,               # KOL fan count
+    niche: str,                     # e.g. "beauty", "fashion"
+    duration_sec: float = 15.0,    # video duration (0 for image posts)
+    post_time: datetime | None = None,
+    desc_emb: np.ndarray | None = None,  # body text embedding
+    topics: list | None = None,
+    has_img: bool = False,
+    img_count: int = 0,
+    post_type: str = "video",       # "video" | "image"
+)
+# Returns: {"exp": float, "read": float, "like": float, "coll": float,
+#           "comm": float, "exp_low": float, "exp_p50": float, "exp_high": float, ...}
+```
+
+When no pkl is present (`prs.is_ready()` returns `False`), callers fall through to the structural formula in the legacy world model.
+
+### Checking PRS status
+
+```python
+from oransim.platforms.xhs.prs import PRS
+
+print(PRS.info())
+# {"loaded": True, "version": "v2.5-quantile", "n_training": ...,
+#  "targets": ["exp", "read", "like", "coll", "comm"], ...}
+```
+
+## Simulate an impression on XHS
+
+The aggregate `simulate_impression` path (used by the MVP predict API) goes through the legacy world model. The agent-level path uses `PlatformWorldModel.simulate_impression` with the full population matrix.
+
+```python
+from oransim.platforms.xhs.world_model_legacy import PlatformWorldModel, AudienceFilter
+from oransim.data.population import Population
+
+# Build a population (or load from the demo corpus)
+pop = Population.build(n=10_000, seed=42)
+wm = PlatformWorldModel(pop)
+
+# Define a creative (any object with a .content_emb attribute)
+import numpy as np
+creative = type("Creative", (), {
+    "content_emb": np.random.randn(64).astype("float32"),
+    "duration_sec": 20.0,
+})()
+
+# Optional audience filter — soft targeting, not hard exclusion
+flt = AudienceFilter(
+    age_buckets=[1, 2],          # 18-24, 25-34
+    gender=0,                    # 0 = female
+    city_tiers=[0, 1],           # tier-1 and tier-2 cities
+    boost_strength=2.0,
+)
+
+result = wm.simulate_impression(
+    creative=creative,
+    platform="xhs",
+    budget_cny=50_000.0,
+    audience_filter=flt,
+    kol=None,
+    rng_seed=0,
+)
+
+print(f"Impressions served: {result.total_impressions:,.0f}")
+print(f"Agents reached:     {len(result.agent_idx):,}")
+```
+
+`result.score_breakdown` contains per-agent arrays for `content`, `platform_activity`, `audience_filter`, and `kol_boost` — useful for causal attribution.
+
+## OSS demo corpus
+
+The public release ships a 21k-note / 3k-KOL demo corpus under `data/synthetic/`:
+
+| File | Contents |
+|---|---|
+| `synthetic_notes.json` | 21,000 synthetic XHS notes with engagement metrics |
+| `synthetic_kols.json` | 3,000 synthetic KOLs across 15 niches |
+| `synthetic_fan_profiles.json` | Fan demographic distributions per KOL |
+| `notes_v3.json` | Extended notes with topic tags and embedding metadata |
+| `niche_priors_calibrated.json` | Per-niche CPM, CTR, CVR calibration values |
+
+This corpus is sufficient to validate the causal mechanism end-to-end. The Enterprise Edition runs on 4.3M+ real notes and 2.1M+ creators refreshed daily.
+
+## Further reading
+
+- [Platform adapter overview](/platforms/overview) — adapter matrix and DataProvider types
+- [TikTok adapter](/platforms/tiktok) — FYP simulation and contrast with XHS priors
+- [Write a custom adapter](/platforms/writing-an-adapter) — implement the `PlatformAdapter` interface

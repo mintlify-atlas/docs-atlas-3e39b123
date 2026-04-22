@@ -1,0 +1,128 @@
+---
+title: "Oransim system architecture overview"
+description: "How Oransim routes a prediction from creative and budget through platform adapters, world model, agent layer, causal engine, and Hawkes diffusion to JSON."
+---
+
+Oransim is a causal digital twin engine for marketing. A single `POST /api/predict` call accepts creative assets, budget allocations, and KOL selections, then routes the request through five layered subsystems to return a structured prediction JSON covering 14 to 19 schemas — from per-KOL attribution and conditional average treatment effects to 14-day engagement forecasts and LLM-backed persona reactions.
+
+## Prediction flow
+
+The full request lifecycle from input to output:
+
+<Steps>
+  <Step title="Creative and budget input">
+    The caller submits creative copy, visual description, audio mood, a budget figure, a platform allocation map, and a KOL list. All text assets are embedded via the Universal Embedding Bus before any downstream computation.
+  </Step>
+  <Step title="Platform adapter">
+    For each platform in the allocation, a `PlatformAdapter` calls its bound `DataProvider` to retrieve or synthesize impression distributions, CPM priors, and audience-match scores. The adapter emits a canonical `ImpressionResult` consumed by the world model and agent layer.
+  </Step>
+  <Step title="World model + agent layer">
+    The world model estimates funnel rates (CTR, CVR, revenue) with P35/P50/P65 quantile bands. In parallel, the agent layer draws decisions for the full `POP_SIZE` IPF-calibrated population; the top-K most salient agents are optionally upgraded to LLM-backed Soul Agent personas.
+  </Step>
+  <Step title="Causal engine">
+    The Pearl 3-step procedure — abduction, action, prediction — is applied across all counterfactual branches. The 64-node SCM with its feedback SCC is evaluated via the Bongers 2021 fixed-point solve. Intervenable nodes are listed in the `/api/dag` response.
+  </Step>
+  <Step title="Hawkes diffusion">
+    The Hawkes diffusion layer projects the 14-day daily engagement cascade. The baseline uses a parametric exponential-kernel Hawkes process; the research stack uses the Causal Neural Hawkes Process for intervention-aware rollouts.
+  </Step>
+  <Step title="Prediction JSON">
+    Soul agent feedback, discourse mediator signals, and Hawkes curve outputs are merged and returned as a structured JSON across 14–19 schemas: `total_kpis`, `per_platform`, `per_kol`, `diffusion_curve`, `cate`, `counterfactual`, `soul_feedback`, `group_chat`, `discourse`, `final_report`, `verdict`, `kol_optimizer`, `kol_content_match`, `tag_lift`, `mediator_impact`, `brand_memory`, `sandbox_snapshot`, `audit_trace`, and `benchmark`.
+  </Step>
+</Steps>
+
+## What runs where
+
+Oransim ships a production-ready baseline stack and a research-grade opt-in stack. Both share the same SCM, agent layer, and Hawkes plumbing; the registry is the extension point.
+
+| Surface | Default (ships today) | Research-grade (opt-in) |
+|---|---|---|
+| World model | LightGBM quantile baseline — `data/models/world_model_demo.pkl` | `CausalTransformerWorldModel` — enable via `POST /api/v2/world_model/predict?model=causal_transformer` |
+| Diffusion | Parametric exponential-kernel Hawkes (Hawkes 1971) | `CausalNeuralHawkesProcess` — enable via `POST /api/v2/diffusion/forecast?model=causal_neural_hawkes` |
+| Agents | `StatisticalAgents` (vectorised, CPU, 100k agents in < 50 ms) | `SoulAgentPool` LLM personas — enable via `use_llm=true` on `/api/predict` |
+| Sandbox | Budget-only edits use Hill saturation + frequency fatigue closed form (`mode: "fast_approx"`). Creative/alloc/KOL edits trigger a full model re-run (`mode: "counterfactual"` or `"full_rerun"`). | — |
+
+<Note>
+The default `/api/predict` route uses the baseline stack because it ships with pretrained weights today. `/api/v2/*` routes are how you A/B swap in the research stack once you have trained it locally. Both routes share the same SCM and agent plumbing.
+</Note>
+
+## Two-axis extensibility
+
+Oransim is designed to extend along two orthogonal axes without touching shared engine code.
+
+<CardGroup cols={2}>
+  <Card title="Platform axis" icon="globe">
+    Add a new platform by implementing `PlatformAdapter` in `backend/oransim/platforms/{platform}/adapter.py`. Each adapter has distinct CPM, CTR, CVR, and duration priors.
+
+    **Current status:** XHS (v1, canonical), TikTok / Instagram Reels / YouTube Shorts / Douyin (MVP, synthetic data). Twitter, Bilibili, and LinkedIn are on the roadmap.
+  </Card>
+  <Card title="DataProvider axis" icon="database">
+    Add a new data source for an existing platform by implementing `DataProvider`. Current providers: Synthetic, CSV, JSON, OpenAPI. The XHS adapter has all four wired up; other platforms use Synthetic until v0.5 real panels land.
+  </Card>
+</CardGroup>
+
+## Component table
+
+<AccordionGroup>
+  <Accordion title="World model components">
+    | Component | Type | Status | Notes |
+    |---|---|---|---|
+    | `LightGBMQuantileWorldModel` | Baseline | Ships with pretrained pkl | 23 features, P35/P50/P65, sub-ms CPU inference |
+    | `CausalTransformerWorldModel` | Research-grade | Weights pending (v0.2) | 6-layer × 256-dim, DAG-aware attention, per-arm CF heads |
+  </Accordion>
+  <Accordion title="Agent layer components">
+    | Component | Type | Status | Notes |
+    |---|---|---|---|
+    | `StatisticalAgents` | Baseline | Ships today | Vectorised numpy, 100k agents < 50 ms |
+    | `SoulAgentPool` | Research-grade | Ships today (requires LLM key for decider mode) | IPF personas + optional LLM decision; `SOUL_POOL_N` configurable |
+  </Accordion>
+  <Accordion title="Diffusion components">
+    | Component | Type | Status | Notes |
+    |---|---|---|---|
+    | `ParametricHawkes` | Baseline | Ships today (prior-initialized) | Exponential kernel, Ogata thinning, zero-GPU |
+    | `CausalNeuralHawkesProcess` | Research-grade | Weights pending (v0.2) | Transformer TPP, counterfactual rollout, treatment/organic event typing |
+  </Accordion>
+  <Accordion title="Causal engine">
+    | Component | Status | Notes |
+    |---|---|---|
+    | 64-node Pearl SCM | Ships today | 8 layers, 117 edges, cyclic with SCC condensation |
+    | `equilibrium_under_do` | Ships today | Bongers 2021 linear fixed-point solve for the feedback SCC |
+    | `dag_dict_unrolled` | Ships today | Strict DAG projection for CausalDAG-Transformer attention |
+  </Accordion>
+</AccordionGroup>
+
+## Module layout
+
+```text
+backend/oransim/
+├── api.py               # FastAPI entry (split across api_routers/ since refactor)
+├── platforms/           # PlatformAdapter × DataProvider
+│   ├── base.py
+│   ├── xhs/             # v1 reference adapter
+│   └── {tiktok,instagram,youtube_shorts,douyin}/
+├── data/schema/         # CanonicalKOL / CanonicalNote / CanonicalFanProfile
+├── agents/              # soul / discourse / group_chat / statistical
+├── causal/              # SCM + Pearl counterfactual + CATE
+├── diffusion/           # Hawkes (parametric + neural)
+├── runtime/             # embedding_bus / real_embedder
+└── sandbox/             # scenario sessions + incremental recompute
+```
+
+## Design principles
+
+<AccordionGroup>
+  <Accordion title="Two-axis extensibility">
+    Adding a platform requires implementing `PlatformAdapter`; adding a data source requires implementing `DataProvider`. Neither change touches the causal engine, world model, or agent layer.
+  </Accordion>
+  <Accordion title="Canonical schemas as contracts">
+    `CanonicalKOL`, `CanonicalNote`, and `CanonicalFanProfile` are the internal vocabulary. Adapters consume canonical types; providers emit canonical types. This decouples platform specifics from the causal core.
+  </Accordion>
+  <Accordion title="Causal first">
+    Every prediction is either a direct `do()` intervention or a counterfactual. Correlation-only shortcuts are rejected at the API boundary. The causal graph and Pearl 3-step procedure are not optional.
+  </Accordion>
+  <Accordion title="Cost-aware agent scaling">
+    Soul agent LLM calls are deduplicated by `(persona, creative, platform)` key via the in-flight dedup pool. Scaling to 10k agents is an infrastructure concern (Ray in Enterprise), not an algorithmic one.
+  </Accordion>
+  <Accordion title="Synthetic-data-first OSS">
+    All shipped models train on synthetic data generated by `backend/scripts/gen_synthetic_data.py`. Real-data training is an Enterprise tier concern. The OSS engine is auditable end-to-end without requiring licensed data.
+  </Accordion>
+</AccordionGroup>

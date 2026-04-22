@@ -1,97 +1,85 @@
 ---
-title: "Introduction"
-description: "Welcome to the new home for your documentation"
+title: "Oransim: Causal Digital Twin for Marketing"
+description: "Predict campaign ROI and rank KOL combinations before spending a dollar. Open-source causal engine built on Pearl SCM and neural Hawkes processes."
 ---
 
-## Setting up
+Oransim is an open-source causal simulation engine for enterprise marketing teams. It answers the three campaign decisions that break traditional tools — pre-launch ROI ranking, mid-campaign intervention planning, and post-mortem counterfactual analysis — on the same causal engine. Clone it, audit the 64-node structural causal model end-to-end, then run simulations on your own scenarios in under 60 seconds.
 
-Get your documentation site up and running in minutes.
-
-<Card
-  title="Start here"
-  icon="rocket"
-  href="/quickstart"
-  horizontal
->
-  Follow our three step quickstart guide.
-</Card>
-
-## Make it yours
-
-Design a docs site that looks great and empowers your users.
-
-<Columns cols={2}>
-  <Card
-    title="Edit locally"
-    icon="pen-to-square"
-    href="/development"
-  >
-    Edit your docs locally and preview them in real time.
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Get a working prediction in 60 seconds using mock mode — no API key required.
   </Card>
-  <Card
-    title="Customize your site"
-    icon="palette"
-    href="/essentials/settings"
-  >
-    Customize the design and colors of your site to match your brand.
+  <Card title="Core Concepts" icon="brain" href="/concepts">
+    Understand the causal engine: SCM, do()-operator, counterfactual heads, and agent population.
   </Card>
-    <Card
-    title="Set up navigation"
-    icon="map"
-    href="/essentials/navigation"
-  >
-    Organize your docs to help users find what they need and succeed with your product.
+  <Card title="Architecture" icon="diagram-project" href="/architecture/overview">
+    Explore the full stack: world model, agent layer, causal engine, and Hawkes diffusion.
   </Card>
-  <Card
-    title="API documentation"
-    icon="terminal"
-    href="/api-reference/introduction"
-  >
-    Auto-generate API documentation from OpenAPI specifications.
+  <Card title="API Reference" icon="code" href="/api/predict">
+    Full reference for POST /api/predict and all 14–19 output schemas.
   </Card>
-</Columns>
+</CardGroup>
 
-## Create beautiful pages
+## What Oransim solves
 
-Everything you need to create world-class documentation.
+Traditional marketing tools answer part of the question. Oransim handles all three critical campaign decisions on one unified causal engine:
 
-<Columns cols={2}>
-  <Card
-    title="Write with MDX"
-    icon="pen-fancy"
-    href="/essentials/markdown"
-  >
-    Use MDX to style your docs pages.
+<CardGroup cols={3}>
+  <Card title="Pre-launch ROI ranking" icon="chart-line">
+    Rank all creative × KOL × budget combinations with P35/P65 confidence bands — before spending a dollar.
   </Card>
-  <Card
-    title="Code samples"
-    icon="code"
-    href="/essentials/code"
-  >
-    Add sample code to demonstrate how to use your product.
+  <Card title="Mid-campaign intervention" icon="sliders">
+    Run `do(kol=swap_A_for_B, day=3)` counterfactual rollouts in 30 seconds to see how ROI shifts.
   </Card>
-  <Card
-    title="Images"
-    icon="image"
-    href="/essentials/images"
-  >
-    Display images and other media.
+  <Card title="Post-mortem counterfactuals" icon="magnifying-glass-chart">
+    Load actuals and apply a `do()` intervention to get a rigorous counterfactual attribution — not just a correlation.
   </Card>
-  <Card
-    title="Reusable snippets"
-    icon="recycle"
-    href="/essentials/reusable-snippets"
-  >
-    Write once and reuse across your docs.
-  </Card>
-</Columns>
+</CardGroup>
 
-## Need inspiration?
+## Get started
 
-<Card
-  title="See complete examples"
-  icon="stars"
-  href="https://mintlify.com/customers"
->
-  Browse our showcase of exceptional documentation sites.
-</Card>
+<Steps>
+  <Step title="Install Oransim">
+    Clone the repo and install the Python package:
+    ```bash
+    git clone https://github.com/OranAi-Ltd/oransim.git
+    cd oransim
+    pip install -e '.[dev]'
+    ```
+  </Step>
+  <Step title="Start the backend in mock mode">
+    No API key required for your first prediction:
+    ```bash
+    LLM_MODE=mock python -m uvicorn oransim.api:app --port 8001
+    ```
+  </Step>
+  <Step title="Run the frontend">
+    ```bash
+    python -m http.server 8090 --directory frontend
+    ```
+    Open `http://localhost:8090`, click **⚡ 极速**, then **🚀 Predict**.
+  </Step>
+  <Step title="Inspect the causal graph">
+    ```bash
+    curl http://localhost:8001/api/graph/inspect
+    ```
+    Every prediction traces back through the 64-node causal graph.
+  </Step>
+</Steps>
+
+## Explore the documentation
+
+<CardGroup cols={2}>
+  <Card title="Platform adapters" icon="plug" href="/platforms/overview">
+    XHS, TikTok, Douyin, Instagram Reels, and YouTube Shorts — plus a guide to writing your own.
+  </Card>
+  <Card title="LLM provider configuration" icon="microchip" href="/guides/llm-providers">
+    Connect OpenAI, Anthropic, Gemini, Qwen, DeepSeek, or any OpenAI-compatible gateway.
+  </Card>
+  <Card title="Running counterfactuals" icon="code-branch" href="/guides/counterfactuals">
+    Use the do()-operator to answer "what if" questions about creative, budget, and KOL swaps.
+  </Card>
+  <Card title="Enterprise edition" icon="building" href="/enterprise">
+    4.3M+ indexed notes, 2.1M+ creators, pretrained model weights, and Ray-distributed agents.
+  </Card>
+</CardGroup>

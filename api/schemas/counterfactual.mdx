@@ -1,0 +1,269 @@
+---
+title: "Counterfactual and CATE output schemas"
+description: "The counterfactual schema returns baseline vs intervention KPI deltas. The cate schema shows treatment effect heterogeneity across demographic segments."
+---
+
+Three schemas cover causal inference outputs: `counterfactual`, `cate`, and `audit_trace`. Together they answer the questions "what would have happened under a different decision?" and "which groups of consumers drove that effect?"
+
+The underlying engine implements Pearl's three-step counterfactual procedure: **Abduction** (freeze per-agent latent noise from the baseline run) → **Action** (apply the `do()` intervention) → **Prediction** (re-run the world model with fixed noise).
+
+## `counterfactual` schema
+
+The counterfactual schema contains the original (factual) scenario KPIs, the alternative (counterfactual) scenario KPIs after applying a `do()` intervention, and delta fields showing the difference.
+
+### Intervention specification
+
+An intervention is a partial override of the scenario. Supported fields are:
+
+```json
+{
+  "platform_alloc": { "xhs": 1.0 },
+  "total_budget": 80000,
+  "audience_filter": { "age_buckets": [1, 2], "gender": 0 },
+  "kol_per_platform": { "xhs": "kol_id_42" }
+}
+```
+
+Only the fields present in the intervention dict are modified; everything else carries over from the baseline with the same abducted noise.
+
+### Schema fields
+
+<ResponseField name="factual" type="object" required>
+  KPIs from the original (baseline) scenario. Same field structure as `total_kpis`.
+
+  <Expandable title="factual KPI fields">
+    <ResponseField name="impressions" type="float">Baseline impressions.</ResponseField>
+    <ResponseField name="clicks" type="float">Baseline clicks.</ResponseField>
+    <ResponseField name="conversions" type="float">Baseline conversions.</ResponseField>
+    <ResponseField name="cost" type="float">Baseline cost.</ResponseField>
+    <ResponseField name="revenue" type="float">Baseline revenue.</ResponseField>
+    <ResponseField name="ctr" type="float">Baseline CTR.</ResponseField>
+    <ResponseField name="cvr" type="float">Baseline CVR.</ResponseField>
+    <ResponseField name="roi" type="float">Baseline ROI.</ResponseField>
+  </Expandable>
+</ResponseField>
+
+<ResponseField name="counterfactual" type="object" required>
+  KPIs from the alternative scenario after applying the intervention. Averaged over 5 Monte Carlo seeds with fixed abducted noise.
+
+  <Expandable title="counterfactual KPI fields">
+    <ResponseField name="impressions" type="float">Counterfactual impressions.</ResponseField>
+    <ResponseField name="clicks" type="float">Counterfactual clicks.</ResponseField>
+    <ResponseField name="conversions" type="float">Counterfactual conversions.</ResponseField>
+    <ResponseField name="cost" type="float">Counterfactual cost (may differ if `total_budget` changed).</ResponseField>
+    <ResponseField name="revenue" type="float">Counterfactual revenue.</ResponseField>
+    <ResponseField name="ctr" type="float">Counterfactual CTR.</ResponseField>
+    <ResponseField name="cvr" type="float">Counterfactual CVR.</ResponseField>
+    <ResponseField name="roi" type="float">Counterfactual ROI.</ResponseField>
+    <ResponseField name="impressions_std" type="float">Standard deviation of impressions across 5 MC seeds.</ResponseField>
+    <ResponseField name="roi_std" type="float">Standard deviation of ROI across 5 MC seeds.</ResponseField>
+  </Expandable>
+</ResponseField>
+
+<ResponseField name="delta" type="object" required>
+  Field-by-field difference: `counterfactual[field] - factual[field]`. Positive values indicate the intervention improves that metric.
+
+  <Expandable title="delta fields">
+    <ResponseField name="impressions" type="float">Change in impressions.</ResponseField>
+    <ResponseField name="clicks" type="float">Change in clicks.</ResponseField>
+    <ResponseField name="conversions" type="float">Change in conversions.</ResponseField>
+    <ResponseField name="revenue" type="float">Change in revenue.</ResponseField>
+    <ResponseField name="roi" type="float">Change in ROI. The most important delta — positive means the intervention is better.</ResponseField>
+    <ResponseField name="ctr" type="float">Change in CTR.</ResponseField>
+    <ResponseField name="cvr" type="float">Change in CVR.</ResponseField>
+  </Expandable>
+</ResponseField>
+
+<ResponseField name="intervention" type="object" required>
+  The intervention dict that was applied. Echoed back for auditability.
+</ResponseField>
+
+<ResponseField name="abduction_mode" type="string" required>
+  The noise abduction method used. One of `"reuse"` (default — reuse sampled noise directly), `"shrink"` (Bayesian shrinkage toward observed outcomes), or `"learned"` (amortized MLP abductor, requires pretrained weights).
+</ResponseField>
+
+### Example
+
+```json
+{
+  "counterfactual": {
+    "factual": {
+      "impressions": 412000.0,
+      "clicks": 8240.0,
+      "conversions": 494.0,
+      "cost": 50000.0,
+      "revenue": 148200.0,
+      "roi": 1.96
+    },
+    "counterfactual": {
+      "impressions": 389000.0,
+      "clicks": 9336.0,
+      "conversions": 598.0,
+      "cost": 50000.0,
+      "revenue": 179400.0,
+      "roi": 2.59,
+      "roi_std": 0.08
+    },
+    "delta": {
+      "impressions": -23000.0,
+      "clicks": 1096.0,
+      "conversions": 104.0,
+      "revenue": 31200.0,
+      "roi": 0.63,
+      "ctr": 0.0040,
+      "cvr": 0.0044
+    },
+    "intervention": {
+      "platform_alloc": { "xhs": 1.0 }
+    },
+    "abduction_mode": "reuse"
+  }
+}
+```
+
+## `cate` schema
+
+Conditional Average Treatment Effect measures how the effect of a campaign intervention varies across different demographic segments of the agent population. A positive CATE for a segment means the intervention improves click probability for that group; a negative CATE means it makes things worse.
+
+Oransim fits a `RandomForestRegressor` on per-agent delta (counterfactual click probability minus baseline click probability) using age, gender, city tier, income decile, and education as features. The top segments by absolute delta are returned.
+
+<Note>
+CATE is computed on the union of baseline and counterfactual agent sets, not the intersection. This means that budget-only interventions, which change who gets an impression rather than per-agent click probability, are still captured as exposure-gain or exposure-loss signals.
+</Note>
+
+<ResponseField name="cate" type="array" required>
+  Array of one or two objects. The first object contains feature importances. The second contains the top demographic segments ranked by absolute CATE magnitude.
+
+  <Expandable title="importances object">
+    <ResponseField name="importances" type="object">
+      Feature importance scores from the Random Forest, summing to 1.0. Keys are `"age"`, `"gender"`, `"city_tier"`, `"income_decile"`, and `"education"`. Higher importance means that dimension explains more variance in the treatment effect across the population.
+    </ResponseField>
+  </Expandable>
+
+  <Expandable title="top_segments object">
+    <ResponseField name="top_segments" type="array">
+      Array of segment objects, sorted by `abs(delta)` descending. Each segment object has:
+
+      - `segment` (string) — human-readable label combining age band and gender, e.g. `"25-34·女"` (female aged 25–34).
+      - `delta` (float) — mean change in click probability for this segment. Positive = this intervention helps this group more than average; negative = it hurts this group.
+      - `n` (integer) — number of agents in this segment in the simulation population.
+    </ResponseField>
+  </Expandable>
+</ResponseField>
+
+### Interpreting CATE results
+
+| `delta` value | Interpretation |
+|---|---|
+| > +0.05 | This segment responds strongly positively to the intervention — consider targeting them specifically |
+| +0.01 to +0.05 | Moderate positive effect — campaign is working for this group |
+| -0.01 to +0.01 | Negligible effect — intervention is approximately neutral for this group |
+| < -0.01 | This segment responds negatively — the intervention may alienate them |
+
+<Warning>
+When `cate` returns a single object with `_diagnostic: "saturated_impression_set"`, it means that the baseline budget has already reached the full population. In this case, CATE is undefined because both scenarios reach the same agents. Increase `POP_SIZE` or use a non-budget intervention (creative swap, KOL change, audience filter) to observe meaningful CATE.
+</Warning>
+
+### Example
+
+```json
+{
+  "cate": [
+    {
+      "importances": {
+        "age": 0.38,
+        "gender": 0.22,
+        "city_tier": 0.19,
+        "income_decile": 0.14,
+        "education": 0.07
+      }
+    },
+    {
+      "top_segments": [
+        { "segment": "25-34·女", "delta": 0.048, "n": 2841 },
+        { "segment": "15-24·女", "delta": 0.031, "n": 1920 },
+        { "segment": "35-44·男", "delta": -0.019, "n": 2103 },
+        { "segment": "45-54·男", "delta": -0.028, "n": 1456 },
+        { "segment": "25-34·男", "delta": 0.012, "n": 2618 }
+      ]
+    }
+  ]
+}
+```
+
+## `audit_trace` schema
+
+The audit trace provides explainability for the prediction. It records which agents fired, which causal paths were activated in the 64-node SCM, and the weight each path contributed to the final KPIs.
+
+<ResponseField name="audit_trace" type="object">
+
+  <Expandable title="audit_trace fields">
+    <ResponseField name="agents_fired" type="integer">
+      Number of agents who received at least one impression in this simulation run.
+    </ResponseField>
+
+    <ResponseField name="agents_clicked" type="integer">
+      Number of agents whose click probability exceeded the Bernoulli draw threshold.
+    </ResponseField>
+
+    <ResponseField name="agents_converted" type="integer">
+      Number of agents whose conversion probability exceeded the draw threshold.
+    </ResponseField>
+
+    <ResponseField name="causal_paths_activated" type="array">
+      List of active causal paths in the SCM for this prediction. Each entry is an array of node names forming a path from an intervention node to an outcome node, e.g. `["budget", "impression_dist", "click_prob", "conversion_prob", "revenue"]`.
+    </ResponseField>
+
+    <ResponseField name="node_contributions" type="object">
+      Map from node name to its fractional contribution to the total ROI prediction. Values sum to 1.0 across the nodes present in `causal_paths_activated`.
+    </ResponseField>
+
+    <ResponseField name="llm_calibration_applied" type="boolean">
+      Whether the LLM soul vote calibration multiplier was applied to clicks, conversions, and revenue in this run.
+    </ResponseField>
+
+    <ResponseField name="llm_calibration_factor" type="float">
+      The calibration multiplier value, if applied. Equal to the fraction of souls who `will_click=true` divided by the model's baseline CTR. Null if calibration was not applied.
+    </ResponseField>
+
+    <ResponseField name="cross_platform_overlap_discount" type="float">
+      The actual discount factor applied to conversions and revenue for cross-platform overlap: `1 - overlap * 0.55`. 1.0 means no discount was applied (single platform or zero overlap).
+    </ResponseField>
+
+    <ResponseField name="monte_carlo_seeds" type="integer">
+      Number of Monte Carlo seeds averaged. Always 1 for the factual run; 5 for counterfactual runs.
+    </ResponseField>
+
+    <ResponseField name="abduction_mode" type="string">
+      Noise abduction mode used. One of `"reuse"`, `"shrink"`, or `"learned"`.
+    </ResponseField>
+  </Expandable>
+</ResponseField>
+
+### Example
+
+```json
+{
+  "audit_trace": {
+    "agents_fired": 24800,
+    "agents_clicked": 496,
+    "agents_converted": 30,
+    "causal_paths_activated": [
+      ["budget", "impression_dist", "click_prob", "conversion_prob", "revenue"],
+      ["kol_niche_match", "click_prob", "conversion_prob", "revenue"],
+      ["creative_quality", "click_prob", "revenue"]
+    ],
+    "node_contributions": {
+      "budget": 0.41,
+      "kol_niche_match": 0.29,
+      "creative_quality": 0.19,
+      "cross_platform_overlap": 0.11
+    },
+    "llm_calibration_applied": false,
+    "llm_calibration_factor": null,
+    "cross_platform_overlap_discount": 0.86,
+    "monte_carlo_seeds": 1,
+    "abduction_mode": "reuse"
+  }
+}
+```

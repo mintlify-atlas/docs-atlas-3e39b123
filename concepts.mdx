@@ -1,0 +1,243 @@
+---
+title: "Key concepts in Oransim"
+description: "Learn the core ideas behind Oransim: structural causal models, the do()-operator, counterfactual heads, agent population, and Hawkes diffusion."
+---
+
+Oransim is not a black-box predictor — every prediction flows through a chain of explicit causal mechanisms that you can inspect, modify, and audit. This page explains the five core ideas behind the engine: the structural causal model that represents marketing physics, the `do()`-operator that enables counterfactual reasoning, the per-arm prediction heads that estimate treatment effects, the IPF-calibrated virtual consumers that simulate user behaviour, and the Hawkes process that models how engagement spreads over 14 days.
+
+## Structural causal model (SCM)
+
+A **structural causal model** encodes causal relationships as a directed graph in which each node has a structural equation — a function that computes its value from its parents and an exogenous noise term. In Oransim, the graph represents the marketing funnel from macro environment through brand memory, campaign decisions, algorithmic distribution, user state, social discourse, and funnel outcomes.
+
+The shipped SCM has **64 nodes across 8 layers** and **117 directed edges**:
+
+| Layer | Label | Example nodes |
+|---|---|---|
+| L1 | Macro / exogenous | `macro_env`, `weather`, `holiday_calendar`, `competitor_action` |
+| L2 | Brand stocks | `brand_awareness`, `brand_favor`, `brand_equity`, `prior_purchase` |
+| L3 | Campaign decisions | `total_budget`, `platform_alloc`, `kol_choice`, `creative_caption` |
+| L4 | Algorithmic distribution | `ecpm_bid`, `impression_dist`, `recsys_amplification`, `organic_amplification` |
+| L5 | User state | `attention`, `user_fatigue`, `user_mood`, `comprehension` |
+| L6 | Social discourse | `comment_sentiment`, `group_consensus`, `group_polarization`, `viral_score` |
+| L7 | Funnel | `click`, `engagement`, `add_to_cart`, `conversion`, `repurchase` |
+| L8 | Outcomes | `roi`, `roas`, `brand_lift_aware`, `ltv_increment`, `nps_delta` |
+
+Each node is an `SCMNode` dataclass carrying its layer, category (`exogenous`, `decision`, `mediator`, `state`, `outcome`), whether it is intervenable, and which module computes it:
+
+```python
+from oransim.causal.scm import NODES, EDGES, INTERVENABLE
+
+print(len(NODES))       # 64
+print(len(EDGES))       # 117 (before deduplication; exact count may vary slightly)
+print(INTERVENABLE)     # {'total_budget', 'platform_alloc', 'kol_choice', ...}
+```
+
+The graph includes **long-term feedback loops** — for example, `repurchase → brand_equity → ecpm_bid → impression_dist` — which make it strictly cyclic. Oransim handles cycles using the Bongers et al. 2021 cyclic-SCM generalisation, treating the feedback strongly-connected component as a linear fixed-point system `x = Mx + b` with equilibrium `x* = (I-M)⁻¹b`.
+
+<AccordionGroup>
+  <Accordion title="Inspecting the full causal graph via the API">
+    Once the backend is running, you can retrieve the full graph as JSON — nodes, edges, intervenable set, and per-layer statistics:
+
+    ```bash
+    curl http://localhost:8001/api/graph/inspect
+    ```
+
+    The response includes `n_nodes`, `n_edges`, per-layer breakdowns, and the `intervenable` list — the nodes on which you can call `do()`.
+  </Accordion>
+
+  <Accordion title="Time-unrolled DAG projection">
+    Some downstream modules require a strict acyclic graph — for example, the CausalDAG-Transformer attention mask and textbook Pearl three-step abduction. Oransim provides a time-unrolled projection where each original node becomes `N_t0, N_t1, ..., N_t{K-1}`, non-feedback edges are replicated within each time slice, and feedback edges cross to the next slice.
+
+    At `n_steps=2`, the 64 original nodes and 117 edges (cyclic) unroll to 128 nodes and 220 edges (strict DAG, with 14 feedback edges detected automatically via DFS back-edge analysis):
+
+    ```python
+    from oransim.causal.scm import dag_dict_unrolled
+
+    dag = dag_dict_unrolled(n_steps=2)
+    print(dag["n_nodes"])   # 128
+    print(dag["n_edges"])   # 220
+    print(dag["feedback_edges"])  # the 14 cross-time edges
+    ```
+  </Accordion>
+
+  <Accordion title="Feedback SCC and equilibrium solver">
+    The shipped graph has exactly one non-singleton strongly-connected component — the long-term brand/funnel feedback loop. You can extract it and compute the equilibrium values under a `do()` intervention:
+
+    ```python
+    from oransim.causal.scm import get_feedback_scc, equilibrium_under_do
+
+    scc = get_feedback_scc()
+    result = equilibrium_under_do(
+        intervention={"total_budget": 100000.0},
+        method="linear_closed_form",
+    )
+    print(result["equilibrium"])       # node → equilibrium value
+    print(result["spectral_radius"])   # must be < 1 for convergence
+    ```
+  </Accordion>
+</AccordionGroup>
+
+## Pearl's `do()`-operator
+
+The `do()`-operator is the formal tool for representing interventions in a causal model. Where a conditional probability `P(Y | X = x)` asks "given that we *observe* X = x, what is Y?", the intervention `P(Y | do(X = x))` asks "if we *force* X = x (ignoring whatever would have caused X naturally), what is Y?". The distinction is the difference between correlation and causation.
+
+In marketing terms: observing that high-budget campaigns tend to have high ROI is a correlation (expensive brands are already strong). Forcing budget from ¥0 to ¥500k in the SCM — `do(total_budget = 500000)` — isolates the causal effect of budget spend by severing the natural causes of budget (brand equity, historical spend patterns) and clamping the value.
+
+Oransim evaluates `do()` queries using Pearl's three-step abduction–action–prediction procedure:
+
+<Steps>
+  <Step title="Abduction">
+    Use the observed factual outcome to infer the exogenous noise variables `U` for each agent and each graph node. At the agent layer, noise is sampled at population generation time and re-used across counterfactual branches. At the graph layer, per-node residuals are frozen from the baseline run.
+  </Step>
+  <Step title="Action">
+    Apply the intervention: clamp the intervened node to the specified value and sever its incoming edges (truncated factorisation). Nodes listed in `INTERVENABLE` — `total_budget`, `platform_alloc`, `kol_choice`, `creative_caption`, `creative_visual`, `bid_strategy`, and others — are the supported intervention targets.
+  </Step>
+  <Step title="Prediction">
+    Propagate through the modified graph. For the acyclic subgraph, this is a single topological forward pass. For the feedback SCC, Oransim runs the linear fixed-point solver (2–3 passes empirically converge on the shipped graph) using the Bongers 2021 cyclic-SCM treatment.
+  </Step>
+</Steps>
+
+<Info>
+  The `do()`-operator is what enables mid-campaign intervention queries like `do(kol=swap_A_for_B, day=3)`. You intervene on `kol_choice` in the SCM, rerun the prediction with the same frozen noise, and compare the resulting 14-day diffusion curve against the factual baseline — giving you the causal effect of the swap, not just the correlation.
+</Info>
+
+## Counterfactual reasoning and per-arm heads
+
+**Counterfactual reasoning** goes one step beyond `do()`-queries. A `do()`-query asks "what would happen if we intervened?" without reference to what actually happened. A counterfactual query asks "given that we *observed* outcome Y under treatment T, what would Y have been under a different treatment T'?" — fixing the same noise realization across both branches.
+
+In practice: you ran Campaign A and observed 3.2% CTR. The counterfactual question is "with the *same* audience, the *same* competitive environment, and the *same* exogenous conditions, what CTR would Campaign B have produced?" Abduction infers the noise that produced the 3.2% CTR; the counterfactual branch substitutes Campaign B and propagates forward.
+
+Oransim implements counterfactual prediction in two places:
+
+**At the world model level**, the Causal Transformer uses per-arm counterfactual heads following TARNet (Shalit et al., ICML 2017) and Dragonnet (Shi et al., NeurIPS 2019). The shared representation network maps campaign features to a balanced latent space; separate quantile heads for each discrete treatment arm (`kol_tier`, `platform`, `creative_variant`) then predict P35/P50/P65 independently.
+
+```python
+from oransim.world_model import get_world_model, CausalTransformerWMConfig
+
+wm = get_world_model("causal_transformer", config=CausalTransformerWMConfig(
+    use_counterfactual_head=True,
+    balancing_loss="hsic",        # HSIC representation balancing (Gretton 2005)
+))
+
+pred = wm.predict(features)            # factual: P(Y | T=t_observed)
+cf   = wm.counterfactual(features, arm_idx=2)  # do(T = arm 2)
+```
+
+**At the SCM level**, the `equilibrium_under_do` function computes the counterfactual equilibrium of the feedback SCC under a given intervention, isolating the causal path from decision node to outcome node.
+
+<AccordionGroup>
+  <Accordion title="Representation balancing — why it matters">
+    In observational marketing data, treatment assignment is not random — high-budget campaigns tend to go to already-strong brands, large KOLs tend to be paired with high-production creatives. A naive model that learns from this data conflates brand strength with budget effect. Representation balancing (HSIC or adversarial-IPTW) decorrelates the learned latent representation from treatment assignment, reducing this bias in counterfactual predictions. The Causal Transformer uses BCAUSS + CaT (Melnychuk et al., ICML 2022) to enforce this.
+  </Accordion>
+
+  <Accordion title="P35 / P50 / P65 confidence bands">
+    Every KPI prediction is a triple of quantile estimates rather than a point estimate. P35 is a conservative lower bound ("pessimistic scenario"), P50 is the median, and P65 is an optimistic upper bound. The enterprise pilot success criterion — P35/P65 bands containing the actual KPI ≥ 80% of the time — tests whether these bands are calibrated, not just whether the median is accurate. The LightGBM baseline uses three separate quantile regressors (one per quantile level) per KPI; the Causal Transformer learns all three from a shared backbone with separate output heads.
+  </Accordion>
+</AccordionGroup>
+
+## World model
+
+The world model predicts funnel KPIs — impressions, clicks, conversions, revenue — from campaign features. Two implementations ship:
+
+**LightGBM quantile baseline** (`lightgbm_quantile`): three quantile regressors (P35/P50/P65) per KPI, sub-millisecond inference, zero GPU requirement. A shipped `pkl` file (`data/models/world_model_demo.pkl`) consumes 23 features: 7 tabular (platform, niche, budget, KOL tier, fan count, engagement rate) plus 16 PCA-reduced text-embedding dimensions. This is the default for `POST /api/predict`.
+
+```python
+from oransim.world_model import get_world_model
+
+wm = get_world_model("lightgbm_quantile")
+```
+
+**Causal Transformer** (`causal_transformer`): a 6-layer × 256-dim Transformer that ingests heterogeneous campaign features and predicts P35/P50/P65 for each funnel KPI. Key features:
+
+- **Token-type factorisation** (CaT, Melnychuk et al., ICML 2022): inputs split into *Covariate*, *Treatment*, and *Outcome* tokens with distinct type embeddings
+- **DAG-aware attention**: each token attends only to its topological ancestors in the causal graph (mask derived from the 64-node SCM)
+- **Per-arm counterfactual heads** (TARNet / Dragonnet): one quantile head per discrete treatment arm
+- **Representation balancing** (HSIC / adversarial-IPTW): decorrelates learned representations from treatment assignment
+- **In-context amortization** (CInA, Arik & Pfister, NeurIPS 2023, optional): conditions on a context set of prior campaigns for zero-shot causal inference
+
+<Warning>
+  The Causal Transformer architecture and training loop ship in the OSS release but pretrained weights are not yet included. The model falls back gracefully to LightGBM if PyTorch is unavailable or if no checkpoint is loaded. Pretrained weights ship with OrancBench v0.5 (Q4 2026) and are included in the Enterprise Edition.
+</Warning>
+
+## Agent population
+
+The agent layer simulates the audience that receives the campaign. Agents are generated via **Iterative Proportional Fitting** (IPF / Deming-Stephan 1940) against real Chinese demographic distributions — age × gender × region × income × platform — so the joint distribution of the synthetic population matches the observed marginals without requiring a joint survey.
+
+Each agent carries:
+- Demographics and psychographics
+- Platform-specific engagement priors
+- Niche/category affinity vectors
+- Time-of-day activity curves
+- Social graph embeddings
+
+Two agent types operate in the same simulation:
+
+**`StatisticalAgents`** (default): vectorised, CPU-only. Click decisions are Bernoulli draws against the agent's statistical `click_prob`, with a +40% niche-match lift applied when the creative's niche aligns with the agent's affinity vector. Zero LLM cost, deterministic given a fixed seed — used for CATE and ROI numerical reproducibility.
+
+**`SoulAgents`** (`use_llm=True` on `POST /api/predict`): the top-K most salient agents for a scenario are upgraded to LLM-backed personas (Park et al. 2023, Generative Agents style). Each persona:
+
+1. Generates a persona card from its demographic vector
+2. Evaluates the creative (reaction, emotional response, purchase intent)
+3. Optionally participates in a simulated group chat (Sunstein 2017 group polarisation dynamics)
+4. Feeds second-wave mediators (`comment_sentiment`, `group_consensus`) back into the causal graph
+
+<Info>
+  `SOUL_POOL_N` (default 100 for the demo) controls how many agents are eligible for LLM upgrade per prediction. The OSS runs this in a single process; the Enterprise Edition distributes soul agents across a Ray actor pool, scaling to 10k+ LLM personas in parallel with vLLM batched inference.
+</Info>
+
+<AccordionGroup>
+  <Accordion title="Template mode vs LLM-decider mode">
+    **Template mode** (`use_llm=False`, default): click decision is a Bernoulli draw against `click_prob`. The persona picks a consistent template `reason`, `comment`, and `feel`. Zero LLM cost, fully reproducible — the recommended mode for CATE and ROI benchmarking.
+
+    **LLM-decider mode** (`use_llm=True`): a real LLM receives the full persona card plus creative and KOL context, and returns a structured JSON with `will_click`, `reason`, `comment`, `feel`, and `purchase_intent_7d`. The LLM's `will_click` is the agent's actual decision — not overridden by the statistical prior. This adds non-determinism per persona; for strict reproducibility either stay in template mode or pin `LLM_TEMPERATURE=0`.
+  </Accordion>
+</AccordionGroup>
+
+## Hawkes diffusion
+
+After the causal engine computes the funnel KPIs, the diffusion layer models how engagement spreads over a 14-day window. Marketing engagement is not a static event — a KOL post generates an initial burst of impressions, which triggers likes and comments, which surface the content to more users, which generates a second wave. This self-exciting temporal structure is captured by a Hawkes process.
+
+Two diffusion models ship:
+
+**`ParametricHawkes`** (baseline): classical exponential-kernel multivariate Hawkes process (Hawkes 1971) with closed-form intensity and log-likelihood, and Ogata (1981) thinning sampler. Zero-dependency fallback and the ablation baseline for OrancBench.
+
+```python
+from oransim.diffusion import get_diffusion_model
+
+ph = get_diffusion_model("parametric_hawkes")
+forecast = ph.forecast(seed_events=[(0, "impression"), (12, "like")])
+```
+
+**`CausalNeuralHawkesProcess`** (primary): a Transformer-parameterised neural temporal point process combining:
+
+- **Mei & Eisner (NeurIPS 2017)** — Neural Hawkes Process, continuous-time neural intensity function
+- **Zuo et al. (ICML 2020)** — Transformer Hawkes Process, self-attention backbone
+- **Geng et al. (NeurIPS 2022)** — Counterfactual Temporal Point Processes, `do()`-semantics for event streams
+- **Noorbakhsh & Rodriguez (2022)** — formal `do()` queries on marked point processes
+
+The key addition over classical Hawkes is **first-class `do()` support**: explicit `organic` vs `paid_boost` event typing with an intervention-aware intensity decoder, enabling queries like "what if we had stopped boosting on day 3?":
+
+```python
+from oransim.diffusion import get_diffusion_model
+
+nh = get_diffusion_model("causal_neural_hawkes")
+factual = nh.forecast(seed_events=[(0, "impression"), (12, "like")])
+cf = nh.counterfactual_forecast(
+    seed_events,
+    intervention={"mute_at_min": 4320}  # stop boosting 3 days in (day 3 = 3×1440 min)
+)
+```
+
+<AccordionGroup>
+  <Accordion title="Ogata thinning sampler">
+    Both the parametric and neural Hawkes models use the Ogata (1981) thinning algorithm to generate event sequences from the conditional intensity function. The algorithm works by generating candidate events from a dominating Poisson process and accepting each event with probability proportional to the ratio of the actual intensity to the dominating rate. This produces exact samples from the point process without discretizing time.
+  </Accordion>
+
+  <Accordion title="14-day rollout and the diffusion_curve output">
+    A `POST /api/predict` response includes a `diffusion_curve` schema: a 14-element array of daily `{impressions, engagements, organic_amplification}` values computed by the Hawkes model seeded with the causal engine's day-0 output. The `organic_amplification` column feeds back into the SCM's `L4 / organic_amplification` node for multi-cycle scenarios.
+  </Accordion>
+
+  <Accordion title="Weights status">
+    The Causal Neural Hawkes architecture, training loop (NLL with Monte Carlo compensator), forecast sampler, and counterfactual rollout all ship in the OSS release today. Pretrained weights trained on OranAI's synthetic event streams ship with OrancBench v0.5. Until then, the default pipeline uses the parametric Hawkes baseline.
+  </Accordion>
+</AccordionGroup>

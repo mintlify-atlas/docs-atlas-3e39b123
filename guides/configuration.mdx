@@ -1,0 +1,119 @@
+---
+title: "Configure Oransim with environment variables"
+description: "All environment variables for Oransim: LLM mode, API keys, model selection, agent pool size, CORS, and worker deployment settings."
+---
+
+Oransim is configured entirely through environment variables — no config files required. Copy `.env.example` to `.env`, fill in your values, and export them before starting the server. All variables have safe defaults so the engine runs in mock mode out of the box with no keys set.
+
+<Warning>
+**Single-worker requirement.** Setting `WEB_CONCURRENCY`, `WORKERS`, or `UVICORN_WORKERS` to `2` or higher triggers a startup warning. The OSS runtime stores the agent population, world model, Embedding Bus indexes, and brand-memory cache in **process-local singletons**. Each extra worker holds its own independent ~GB copy of state, and sandbox / brand-memory / UEB results will diverge across requests. Run a single worker in production. A Redis-backed shared-state backend is available in the Enterprise Edition.
+</Warning>
+
+## Full variable reference
+
+| Variable | Default | Description |
+|---|---|---|
+| `LLM_MODE` | `mock` | `mock` for offline deterministic stubs; `api` to call a real LLM |
+| `LLM_PROVIDER` | `openai` | Native request format: `openai`, `anthropic`, `gemini`, `qwen` |
+| `LLM_BASE_URL` | `https://api.openai.com/v1` | Base URL for the active LLM provider |
+| `LLM_API_KEY` | _(unset)_ | API key for the LLM endpoint |
+| `LLM_MODEL` | `gpt-5.4` | Model identifier passed to the provider |
+| `LLM_STREAM` | `1` | Stream responses when possible (`1` = enabled) |
+| `LLM_CONCURRENCY` | `15` | Maximum parallel in-flight LLM requests |
+| `LLM_TIMEOUT` | `15` | Per-request LLM timeout in seconds |
+| `SOUL_POOL_N` | `100` | Number of LLM persona agents in the soul pool |
+| `POP_SIZE` | `100000` | Virtual consumer population size (minimum `10000`) |
+| `PORT` | `8001` | Backend API port |
+| `OSIM_CORS_ORIGINS` | `http://localhost:8090,...` | Comma-separated exact CORS origin allowlist |
+| `OSIM_CORS_ORIGIN_REGEX` | `^https?://[^/]+:(8090\|8091\|...)$` | Regex matching additional CORS origins |
+| `WEB_CONCURRENCY` | _(unset)_ | Gunicorn/uvicorn worker count — keep at `1` |
+| `WORKERS` | _(unset)_ | Alternative worker count variable — keep at `1` |
+| `UVICORN_WORKERS` | _(unset)_ | Uvicorn-specific worker count — keep at `1` |
+
+### Provider-specific overrides
+
+The variables below are optional. When set, they take priority over `LLM_BASE_URL` and `LLM_API_KEY` for the matching provider:
+
+| Variable | Provider | Description |
+|---|---|---|
+| `ANTHROPIC_API_KEY` | anthropic | Anthropic API key |
+| `ANTHROPIC_BASE_URL` | anthropic | Override Anthropic endpoint |
+| `ANTHROPIC_VERSION` | anthropic | API version header (default `2023-06-01`) |
+| `GEMINI_API_KEY` | gemini | Google Gemini API key |
+| `GEMINI_BASE_URL` | gemini | Override Gemini endpoint |
+| `DASHSCOPE_API_KEY` | qwen | Alibaba DashScope API key |
+| `DASHSCOPE_BASE_URL` | qwen | Override DashScope endpoint |
+| `EMB_BASE_URL` | all | Separate endpoint for text embeddings (defaults to `LLM_BASE_URL`) |
+| `EMB_MODEL` | all | Model for `text-embedding-3-small` or equivalent |
+
+---
+
+## Key variables explained
+
+<ParamField path="env.LLM_MODE" type="string" default="mock">
+  Controls whether the LLM layer makes real API calls.
+
+  - `mock` — returns deterministic stub responses. No API key required. Every LLM-driven feature (soul personas, group chat, comment-section discourse, verdict generation, LLM KPI calibration) falls back to templates. Good for CI, local exploration, and reproducible tests.
+  - `api` — calls the real provider specified by `LLM_PROVIDER`. Requires `LLM_API_KEY`.
+</ParamField>
+
+<ParamField path="env.LLM_PROVIDER" type="string" default="openai">
+  Selects the native request format used by the soul-agent layer.
+
+  Accepted values: `openai` (also covers DeepSeek, vLLM, any OpenAI-compatible gateway), `anthropic`, `gemini`, `qwen`. Aliases: `openai_compat`, `claude`, `google`, `dashscope`.
+</ParamField>
+
+<ParamField path="env.LLM_CONCURRENCY" type="number" default="15">
+  Maximum number of simultaneous LLM requests. The soul-agent layer uses an in-flight request coalescing pattern (leader/follower dedup) so identical persona prompts share a single upstream call. Reduce this value to limit API spend; increase it to cut wall-clock time on large soul pools.
+</ParamField>
+
+<ParamField path="env.SOUL_POOL_N" type="number" default="100">
+  Number of LLM-backed virtual personas. At runtime this is further capped by the `n_souls` field on the prediction request (max `1000`). Larger pools produce richer `soul_feedback` and `group_chat` outputs at the cost of more LLM calls. Persona cards are cached so repeated calls for the same agent are free.
+</ParamField>
+
+<ParamField path="env.POP_SIZE" type="number" default="100000">
+  Total virtual consumer population. Must be at least `10000` — below that the Embedding Bus sample indexing fails on startup. Use `1000000` for full-fidelity production runs; reduce to `10000`–`50000` for faster development iterations. Enterprise Edition scales to 1M+ via Ray.
+</ParamField>
+
+<ParamField path="env.OSIM_CORS_ORIGINS" type="string">
+  Comma-separated list of exact origins allowed by the CORS middleware. The default allows `localhost:8090` and `127.0.0.1:8090` for the bundled frontend demo.
+
+  For production, set an explicit allowlist and clear `OSIM_CORS_ORIGIN_REGEX`:
+
+  ```bash
+  OSIM_CORS_ORIGINS=https://your-frontend.example.com
+  OSIM_CORS_ORIGIN_REGEX=
+  ```
+</ParamField>
+
+<ParamField path="env.OSIM_CORS_ORIGIN_REGEX" type="string">
+  Regex pattern matched against the `Origin` header. The default admits any host on the common demo ports (`8090`, `8091`, `8092`, `8094`, `8001`), which lets a public-IP frontend reach a local backend without extra config. Set to an empty string to disable for production.
+</ParamField>
+
+---
+
+## Minimal production `.env`
+
+```bash .env
+# LLM
+LLM_MODE=api
+LLM_PROVIDER=openai
+LLM_BASE_URL=https://api.openai.com/v1
+LLM_API_KEY=sk-proj-...
+LLM_MODEL=gpt-4o-mini
+
+# Agent pool
+SOUL_POOL_N=100
+POP_SIZE=100000
+
+# Server
+PORT=8001
+
+# CORS — replace with your frontend origin
+OSIM_CORS_ORIGINS=https://your-frontend.example.com
+OSIM_CORS_ORIGIN_REGEX=
+```
+
+<Warning>
+Do **not** set `WEB_CONCURRENCY`, `WORKERS`, or `UVICORN_WORKERS` to a value above `1`. Each worker boots a full independent copy of the ~GB runtime state. Sandbox sessions and brand-memory state will be inconsistent across requests if you run more than one worker. Use the Enterprise Edition for multi-worker Redis-backed deployments.
+</Warning>

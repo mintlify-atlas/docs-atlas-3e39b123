@@ -1,0 +1,196 @@
+---
+title: "World model: LightGBM and Causal Transformer"
+description: "Oransim ships a LightGBM quantile baseline and a Causal Transformer, both producing P35/P50/P65 predictions with per-arm counterfactual heads."
+---
+
+Oransim provides two world models that estimate marketing funnel KPIs — impressions, clicks, conversions, and revenue — with calibrated quantile uncertainty bands (P35/P50/P65). The LightGBM baseline ships with a pretrained `pkl` and runs on CPU in sub-millisecond time. The Causal Transformer is a research-grade model with DAG-aware attention and per-arm counterfactual heads; pretrained weights land with OrancBench v0.5.
+
+## Registry pattern
+
+Both models are accessed through a single registry function. The default `/api/predict` route uses the LightGBM baseline; `/api/v2/world_model/predict?model=causal_transformer` opts into the Transformer.
+
+```python
+from oransim.world_model import get_world_model
+
+# Baseline — ships with pretrained pkl
+wm = get_world_model("lightgbm_quantile")
+
+# Research-grade — requires pip install 'oransim[ml]' and trained weights
+wm = get_world_model("causal_transformer")
+
+# List all registered names
+from oransim.world_model.registry import list_world_models
+print(list_world_models())  # ["causal_transformer", "lightgbm_quantile"]
+```
+
+Aliases `"lgbm"`, `"lightgbm"`, `"transformer"`, `"transformer_wm"`, and `"ct_wm"` are also accepted.
+
+## LightGBM quantile baseline
+
+The baseline trains three gradient-boosted quantile regressors per KPI (one each for P35, P50, P65) using LightGBM's `objective: "quantile"`. Inference is a dict-lookup followed by N independent tree evaluations — sub-millisecond on CPU, zero GPU requirement.
+
+**Feature set — 23 features total:**
+
+- 7 tabular scalars: `platform_id`, `niche_idx`, `budget`, `budget_bucket`, `kol_tier_idx`, `kol_fan_count`, `kol_engagement_rate`
+- 16 PCA-reduced text-embedding dimensions (reduced from the full `text-embedding-3-small` output via PCA components shipped inside the pkl)
+
+The embedding input is a deterministic caption per scenario — `"春季 {niche} 新品种草 · {tier} KOL · {budget_bucket}"` — passed through `RealTextEmbedder`. When `OPENAI_API_KEY` is set, the real `text-embedding-3-small` API is used. Without a key, it falls back to a deterministic SHA-256 hash embedder so training and inference remain reproducible offline.
+
+**R² on 200 held-out from 2,000 synthetic scenarios:**
+
+| KPI | R² |
+|---|---|
+| Impressions | 0.88 |
+| Clicks | 0.79 |
+| Revenue | 0.75 |
+| Conversions | 0.71 |
+
+<Warning>
+These R² values are from a closed-loop evaluation: the same synthetic data generator produces both training and held-out splits. They measure fit to the generative assumptions, not external validity. See [Benchmarks](/benchmarks) for the full reproducibility framing.
+</Warning>
+
+### Using the LightGBM model
+
+```python
+from oransim.world_model import get_world_model
+
+wm = get_world_model("lightgbm_quantile")
+
+# Load pretrained pkl (auto-resolves to data/models/lightgbm_quantile/booster.pkl)
+# wm.load_pretrained()
+
+# Or use the HTTP endpoint (which has the matching feature-build logic):
+# POST /api/v2/world_model/predict?model=lightgbm_quantile
+
+# Predict (requires trained boosters)
+features = {
+    "creative_embed": [...],   # 16-dim PCA-reduced text embedding
+    "kol_feat": [...],
+    "demo_feat": [...],
+    "time_feat": [...],
+    "platform_id": 0,
+    "budget": 100000.0,
+}
+prediction = wm.predict(features)
+print(prediction.kpi_quantiles)
+# {"impressions": {0.35: ..., 0.5: ..., 0.65: ...}, "clicks": {...}, ...}
+```
+
+<Note>
+The shipped demo pkl (`data/models/world_model_demo.pkl`) uses the `demo_v2` feature pipeline. This pipeline is implemented in the HTTP endpoint (`backend/oransim/api_routers/v2.py`), not in `LightGBMQuantileWorldModel._featurize`. Calling `load_pretrained()` with the demo pkl from Python will raise a `RuntimeError` with actionable instructions.
+</Note>
+
+## Causal Transformer world model
+
+The Causal Transformer is a 6-layer × 256-dim model that ingests heterogeneous campaign features and predicts three quantile levels per funnel KPI. It draws from the recent causal-Transformer literature:
+
+<CardGroup cols={2}>
+  <Card title="Token-type factorization" icon="layers">
+    Inputs split into **Covariate** (platform, demographic, time), **Treatment** (creative embedding, budget, KOL), and **Outcome** tokens (CInA context only) with distinct type embeddings. Based on CaT (Melnychuk et al., ICML 2022).
+  </Card>
+  <Card title="DAG-aware attention" icon="diagram-project">
+    Each token attends only to its topological ancestors in the 64-node SCM. For the feedback SCC, ancestry is defined on the SCC condensation (Bongers 2021 §3.2). Per-head learnable gate `alpha` on the DAG bias.
+  </Card>
+  <Card title="Per-arm counterfactual heads" icon="code-branch">
+    One quantile head per discrete treatment arm. A single forward pass produces both `predict_factual` and `predict_counterfactual(do(T=t'))` — based on TARNet (Shalit et al., ICML 2017) and Dragonnet (Shi et al., NeurIPS 2019).
+  </Card>
+  <Card title="Representation balancing" icon="scale-balanced">
+    HSIC (Gretton et al. 2005) or adversarial-IPTW loss decorrelates the learned representation from treatment assignment, reducing bias in counterfactual predictions (BCAUSS + CaT approach).
+  </Card>
+</CardGroup>
+
+**Optional:** In-context amortization (CInA, Arik & Pfister, NeurIPS 2023) — the model can attend to a `context_size` set of prior campaigns for amortized zero-shot causal inference.
+
+### Architecture details
+
+| Hyperparameter | Default value |
+|---|---|
+| `d_model` | 256 |
+| `n_heads` | 8 |
+| `n_layers` | 6 |
+| `d_ff` | 1024 |
+| `dropout` | 0.1 |
+| `n_treatment_arms` | 4 |
+| `balancing_loss` | `"hsic"` |
+| `dag_attention_bias` | `True` |
+| `creative_embed_dim` | 1536 (OpenAI `text-embedding-3-small`) |
+
+### Using the Causal Transformer
+
+```python
+from oransim.world_model import get_world_model, CausalTransformerWMConfig
+
+wm = get_world_model("causal_transformer", config=CausalTransformerWMConfig(
+    dag_attention_bias=True,
+    balancing_loss="hsic",
+    use_counterfactual_head=True,
+))
+
+# Factual prediction
+pred = wm.predict(features)
+print(pred.kpi_quantiles)
+# {"impressions": {0.35: ..., 0.5: ..., 0.65: ...}, ...}
+
+# Counterfactual prediction: do(T = arm 2)
+cf = wm.counterfactual(features, arm_idx=2)
+print(cf.kpi_quantiles)
+print(cf.latent)  # {"head": "counterfactual", "arm_idx": 2, "context_size": 0}
+```
+
+<Note>
+Requires `pip install 'oransim[ml]'` (brings in PyTorch). Falls back gracefully to the LightGBM baseline if `torch` is unavailable.
+</Note>
+
+### Setting the DAG attention mask
+
+```python
+from oransim.causal.scm import EDGES, NODES
+
+# Build a token_to_node mapping for your 7-token input layout
+# -1 for free tokens (e.g., CLS)
+token_to_node = [-1, 0, 1, 2, 3, 4, 5]  # example mapping
+
+node_names = [n.name for n in NODES]
+edge_indices = [(node_names.index(s), node_names.index(t)) for s, t in EDGES]
+
+wm.set_dag_from_edges(
+    n_nodes=len(NODES),
+    edges=edge_indices,
+    token_to_node=token_to_node,
+)
+```
+
+The SCC condensation and Tarjan's algorithm are applied internally to handle the cyclic graph — nodes in the same SCC are mutually ancestral.
+
+## Budget model
+
+Both world model paths use the same closed-form budget curves for the Sandbox's fast-approx mode:
+
+**Hill saturation** (Dubé & Manchanda 2005) — captures diminishing returns on impressions:
+
+$$\text{effective\_impr\_ratio}(x) = \frac{(1 + K) \cdot x}{K + x}$$
+
+**Frequency fatigue** (Naik & Raman 2003) — captures CTR decay from overexposure:
+
+$$\text{ctr\_decay}(r) = \max(0.5,\ 1.0 - 0.08 \cdot \max(0, \log_2 r))$$
+
+These formulas identify an optimal budget point and model realistic campaign dynamics including the fatigue inflection. Budget-only slider adjustments in the Sandbox use these closed forms (`mode: "fast_approx"`) so the slider remains responsive; any non-budget edit triggers a full model re-run (`mode: "counterfactual"` or `"full_rerun"`).
+
+## Training your own models
+
+<CodeGroup>
+
+```bash Train LightGBM
+python -m backend.scripts.train_lightgbm_quantile --config default
+# Writes to data/models/lightgbm_quantile/booster.pkl
+```
+
+```bash Train Causal Transformer
+python -m backend.scripts.train_transformer_wm --config default
+# Writes to data/models/causal_transformer_wm/model.pt
+# Requires: pip install 'oransim[ml]'
+```
+
+</CodeGroup>
+
+Both training scripts consume the synthetic dataset under `data/synthetic/`. Swap in the Enterprise Edition real-panel data for production-grade weights.

@@ -1,0 +1,190 @@
+---
+title: "Contribute to Oransim"
+description: "How to contribute to Oransim: platform adapters, world-model improvements, benchmarks, translations, bug fixes — with DCO sign-off and issue templates."
+---
+
+Oransim welcomes contributions from the community. All contributions are licensed under Apache-2.0 — no CLA is required. The only signing requirement is a DCO sign-off on each commit. This page covers what's welcome, how to set up your environment, the coding standards to follow, and the pull request process.
+
+## What contributions are welcome
+
+<CardGroup cols={2}>
+  <Card title="Platform adapters" icon="plug" href="https://github.com/OranAi-Ltd/oransim/issues/new?template=adapter_request.yml">
+    New platform adapters (Twitter/X, LinkedIn, Pinterest, etc.). See `docs/en/platforms/writing-an-adapter.md` in the repo for the adapter interface.
+  </Card>
+  <Card title="Data providers" icon="database">
+    New `DataProvider` implementations for existing platforms. See `docs/en/platforms/writing-a-provider.md`.
+  </Card>
+  <Card title="World-model improvements" icon="brain">
+    New algorithms, calibration improvements, and alternative world-model implementations. Benchmark your changes against the shipped LightGBM baseline.
+  </Card>
+  <Card title="Benchmark scenarios" icon="chart-bar">
+    Additional OrancBench tasks in `data/benchmarks/`. Causal-native tasks that stress-test counterfactual accuracy are especially valuable.
+  </Card>
+  <Card title="Documentation" icon="book">
+    Fixes, translations, tutorials, and architecture explainers. English and Chinese (中英双语) are both first-class.
+  </Card>
+  <Card title="Bug fixes" icon="bug" href="https://github.com/OranAi-Ltd/oransim/issues/new?template=bug_report.yml">
+    Always welcome. Use the Bug Report issue template so maintainers can reproduce the problem quickly.
+  </Card>
+</CardGroup>
+
+<Tip>
+  New to the codebase? Browse [issues labeled `good first issue`](https://github.com/OranAi-Ltd/oransim/issues?q=is%3Aissue+label%3A%22good+first+issue%22) — these are scoped to be approachable without deep knowledge of the causal engine.
+</Tip>
+
+## Developer Certificate of Origin (DCO)
+
+Oransim uses the [Developer Certificate of Origin](https://developercertificate.org/) in place of a CLA. By adding a `Signed-off-by` line to each commit, you confirm you have the right to submit the change under Apache-2.0.
+
+```bash
+# The easiest way — git adds the Signed-off-by trailer automatically
+git commit -s -m "feat: add LinkedIn adapter stub"
+```
+
+Unsigned commits block the PR. If you forget:
+
+```bash
+# Fix the most recent commit
+git commit --amend -s --no-edit
+
+# Fix multiple commits
+git rebase --signoff HEAD~N
+```
+
+## Setup
+
+<Steps>
+  <Step title="Fork and clone">
+    Fork the repo on GitHub, then clone your fork:
+
+    ```bash
+    git clone https://github.com/<your-handle>/oransim.git
+    cd oransim
+    ```
+  </Step>
+  <Step title="Create a feature branch">
+    ```bash
+    git checkout -b feat/my-change
+    ```
+  </Step>
+  <Step title="Install dev dependencies">
+    Python 3.10+ is required.
+
+    ```bash
+    pip install -e '.[dev]'
+    ```
+  </Step>
+  <Step title="Run the backend in mock mode">
+    Mock mode is deterministic and requires no API key — it is the recommended mode for local development and CI.
+
+    ```bash
+    LLM_MODE=mock python -m uvicorn oransim.api:app --port 8001
+    ```
+
+    Run the frontend in a second terminal:
+
+    ```bash
+    python -m http.server 8090 --directory frontend
+    # → http://localhost:8090
+    ```
+  </Step>
+  <Step title="Make your changes and add tests">
+    Test files follow the `test_platforms_*.py` naming pattern for platform adapter tests. General tests live under `tests/`.
+  </Step>
+  <Step title="Run tests and linters">
+    Both must pass before you open a PR.
+
+    ```bash
+    pytest
+    ruff check .
+    black --check .
+    ```
+  </Step>
+  <Step title="Commit with DCO sign-off and push">
+    ```bash
+    git commit -s -m "feat: describe your change"
+    git push origin feat/my-change
+    ```
+  </Step>
+  <Step title="Open a pull request">
+    Open a PR against `main` on the upstream repo. Fill in the PR template and make sure all checklist items are satisfied.
+  </Step>
+</Steps>
+
+## Coding standards
+
+<AccordionGroup>
+  <Accordion title="Code style">
+    - Formatter: **black** with line length 100.
+    - Linter: **ruff** (configured in `pyproject.toml`).
+    - Python version: **3.10+** required. Use `match` statements, `X | Y` union types, and `tomllib` where appropriate.
+    - Type hints are required on all public APIs.
+  </Accordion>
+  <Accordion title="Comments and docstrings">
+    - **Comments**: English only — this keeps the international contributor barrier low.
+    - **User-facing text** (UI strings, error messages): English + Chinese (中英双语).
+    - **Docstrings**: Google style, English only.
+  </Accordion>
+  <Accordion title="Commit messages">
+    Follow [Conventional Commits](https://www.conventionalcommits.org/):
+
+    | Prefix | When to use |
+    |---|---|
+    | `feat:` | New feature |
+    | `fix:` | Bug fix |
+    | `docs:` | Documentation only |
+    | `refactor:` | Refactoring without behavior change |
+    | `test:` | Add or update tests |
+    | `chore:` | Tooling, dependencies, build |
+    | `perf:` | Performance improvement |
+
+    PR titles must also follow Conventional Commits.
+  </Accordion>
+  <Accordion title="Testing patterns">
+    - Run the full suite with `pytest`.
+    - Platform adapter tests use the `test_platforms_*.py` naming pattern. Each adapter should have a corresponding test file.
+    - New behavior must have new or updated tests before the PR is reviewed.
+    - CI runs `ruff check .`, `black --check .`, and `pytest` with a coverage gate on every push.
+  </Accordion>
+</AccordionGroup>
+
+## Pull request checklist
+
+Before opening a PR, confirm all of the following:
+
+- Commits are signed off (`git commit -s`)
+- Tests added or updated for new behavior
+- `pytest` passes locally
+- `ruff check .` and `black --check .` pass
+- Documentation updated if applicable (user-facing API changes, README, `docs/`)
+- `CHANGELOG.md` "Unreleased" section updated
+- PR title follows Conventional Commits
+
+## Proposing significant changes
+
+For substantial features or architectural changes, open a [Feature Request](https://github.com/OranAi-Ltd/oransim/issues/new?template=feature_request.yml) or start a [Discussion](https://github.com/OranAi-Ltd/oransim/discussions) before writing code. Aligning on approach early avoids wasted effort.
+
+For new platform support, file an [Adapter Request](https://github.com/OranAi-Ltd/oransim/issues/new?template=adapter_request.yml) — the team prioritizes based on community demand.
+
+## License
+
+By contributing, you agree your contribution will be licensed under Apache-2.0. No CLA is required — the DCO sign-off is sufficient.
+
+```
+Copyright (c) 2026 OranAI Ltd. (橙果视界（深圳）科技有限公司) and Oransim contributors.
+Licensed under the Apache License, Version 2.0.
+```
+
+## Code of conduct
+
+Oransim follows the [Contributor Covenant v2.1](https://www.contributor-covenant.org/version/2/1/code_of_conduct.html). In summary: be respectful, assume good faith, and focus on the work.
+
+Report unacceptable behavior to [cto@orannai.com](mailto:cto@orannai.com). All complaints are reviewed promptly and treated confidentially.
+
+## Community
+
+| Channel | Link |
+|---|---|
+| GitHub Discussions | https://github.com/OranAi-Ltd/oransim/discussions |
+| GitHub Issues | https://github.com/OranAi-Ltd/oransim/issues |
+| Maintainer email | cto@orannai.com |

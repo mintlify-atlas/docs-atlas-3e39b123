@@ -1,0 +1,325 @@
+---
+title: "Sandbox API — iterative what-if campaign sessions"
+description: "POST /api/sandbox/session starts a scenario session. PATCH and counterfactual endpoints use incremental recomputation for fast what-if iteration."
+---
+
+The Sandbox API lets you hold a campaign scenario in memory and iterate on it — adjusting budget, platform allocation, creative, or KOL mix — and see the KPI delta for each change. Budget-only changes use a closed-form Hill saturation approximation and return near-instantly (`mode: "fast_approx"`). Non-budget changes (creative, platform allocation, KOL swap) trigger a real counterfactual re-run (`mode: "counterfactual"` or `mode: "full_rerun"`).
+
+<Note>
+  Session state is stored in process-local memory. In the OSS single-worker deployment there is no cross-worker synchronisation. Restarting the server or running multiple Uvicorn workers will lose active sessions. Redis-backed shared state is an Enterprise Edition feature.
+</Note>
+
+## Endpoints at a glance
+
+| Method | Path | Description |
+|--------|------|-------------|
+| `POST` | `/api/sandbox/session` | Create a new session with an initial scenario |
+| `GET` | `/api/sandbox/session/{sid}` | Retrieve the current session snapshot |
+| `PATCH` | `/api/sandbox/session/{sid}` | Apply an incremental patch (budget or platform allocation) |
+| `POST` | `/api/sandbox/session/{sid}/counterfactual` | Explicit baseline-vs-counterfactual comparison |
+| `POST` | `/api/sandbox/session/{sid}/explain` | Sample soul quotes for the current scenario state |
+| `GET` | `/api/sandbox/session/{sid}/lifecycle` | Run a Hawkes lifecycle simulation for the current state |
+| `POST` | `/api/sandbox/session/{sid}/undo` | Revert to the previous snapshot |
+| `WS` | `/ws/sandbox/{sid}` | Stream patches and receive snapshots over WebSocket |
+
+---
+
+## POST /api/sandbox/session
+
+Creates a new sandbox session from an initial scenario. Returns a session snapshot including the `session_id` required for all subsequent calls.
+
+### Request body
+
+<ParamField body="creative" type="object" required>
+  The creative to simulate. Same shape as the `creative` field in `PredictRequest`.
+
+  <Expandable title="creative fields">
+    <ParamField body="creative.caption" type="string" required>
+      Ad copy / caption text.
+    </ParamField>
+    <ParamField body="creative.duration_sec" type="number" default="15.0">
+      Video duration in seconds.
+    </ParamField>
+    <ParamField body="creative.visual_style" type="string" default="bright">
+      Visual style descriptor.
+    </ParamField>
+    <ParamField body="creative.music_mood" type="string" default="upbeat">
+      Music mood descriptor.
+    </ParamField>
+    <ParamField body="creative.has_celeb" type="boolean" default="false">
+      Whether the creative features a celebrity.
+    </ParamField>
+  </Expandable>
+</ParamField>
+
+<ParamField body="total_budget" type="number" default="50000">
+  Total campaign budget in CNY.
+</ParamField>
+
+<ParamField body="platform_alloc" type="object" default='{"douyin": 0.6, "xhs": 0.4}'>
+  Budget allocation fractions per platform. Values must sum to 1.0.
+</ParamField>
+
+<ParamField body="daypart" type="string" default="auto">
+  Time-of-day segment. One of: `morning`, `noon`, `afternoon`, `evening`, `late`, `auto`.
+</ParamField>
+
+<ParamField body="today" type="string">
+  ISO 8601 date string for holiday and seasonal context. Defaults to today.
+</ParamField>
+
+<ParamField body="cross_platform_overlap" type="number" default="0.25">
+  Expected audience overlap fraction between platforms.
+</ParamField>
+
+### Response
+
+<ResponseField name="session_id" type="string" required>
+  Unique session identifier. Pass this as `{sid}` in all subsequent requests.
+</ResponseField>
+
+<ResponseField name="kpis" type="object">
+  Baseline KPIs for the initial scenario.
+</ResponseField>
+
+<ResponseField name="mode" type="string">
+  Always `"baseline"` for the initial creation snapshot.
+</ResponseField>
+
+---
+
+## GET /api/sandbox/session/{sid}
+
+Returns the current snapshot of an existing session.
+
+<ParamField path="sid" type="string" required>
+  Session ID returned by `POST /api/sandbox/session`.
+</ParamField>
+
+Returns `404` if the session is not found (e.g. after a server restart).
+
+---
+
+## PATCH /api/sandbox/session/{sid}
+
+Applies an incremental change to the session scenario. Only fields that differ from the current state need to be included in the request body.
+
+### Incremental recomputation logic
+
+| Changed fields | Recomputation mode | `mode` in response |
+|---|---|---|
+| `total_budget` only | Hill saturation closed-form (`fast_approx`) | `"fast_approx"` |
+| `platform_alloc` | Counterfactual re-run against the **baseline** result | `"counterfactual"` |
+| Both or other fields | Full model re-run | `"full_rerun"` |
+
+Budget-only changes use the Hill saturation + frequency-fatigue closed form to keep the UI slider responsive. Non-budget changes always trigger a real model evaluation.
+
+<ParamField path="sid" type="string" required>
+  Session ID.
+</ParamField>
+
+### Request body
+
+<ParamField body="total_budget" type="number">
+  New total budget in CNY. Omit to keep the current value.
+</ParamField>
+
+<ParamField body="platform_alloc" type="object">
+  New platform allocation fractions. Omit to keep the current value.
+</ParamField>
+
+### Response
+
+<ResponseField name="session_id" type="string">
+  Session ID (unchanged).
+</ResponseField>
+
+<ResponseField name="kpis" type="object">
+  Updated KPIs after the patch.
+</ResponseField>
+
+<ResponseField name="mode" type="string">
+  Recomputation mode used: `"fast_approx"`, `"counterfactual"`, or `"full_rerun"`.
+</ResponseField>
+
+---
+
+## POST /api/sandbox/session/{sid}/counterfactual
+
+Explicitly computes the delta between the **original baseline** and a new scenario configuration. Unlike `PATCH`, which always updates the session's current state, this endpoint compares against the session's initial snapshot, making it suitable for what-if analysis that should not modify the session.
+
+Also computes union-semantics CATE (Conditional Average Treatment Effect) for the reached versus unreached populations using the `compute_cate` function.
+
+<ParamField path="sid" type="string" required>
+  Session ID.
+</ParamField>
+
+### Request body
+
+<ParamField body="total_budget" type="number">
+  Counterfactual budget. Omit to keep the baseline value.
+</ParamField>
+
+<ParamField body="platform_alloc" type="object">
+  Counterfactual platform allocation. Fractions are automatically re-normalised to sum to 1.0 and zero-allocation platforms are dropped.
+</ParamField>
+
+### Response
+
+<ResponseField name="baseline_kpis" type="object">
+  KPIs from the original baseline scenario.
+</ResponseField>
+
+<ResponseField name="counterfactual_kpis" type="object">
+  KPIs under the counterfactual configuration.
+</ResponseField>
+
+<ResponseField name="delta" type="object">
+  Per-KPI absolute delta: `counterfactual_kpis[k] − baseline_kpis[k]`. Positive values indicate improvement.
+</ResponseField>
+
+<ResponseField name="cate" type="object[]">
+  Union-semantics Conditional Average Treatment Effect estimates for each demographic subgroup — reached population vs. unreached population under the intervention.
+</ResponseField>
+
+---
+
+## POST /api/sandbox/session/{sid}/explain
+
+Samples soul agent quotes for the session's **current** scenario state, without modifying the session.
+
+<ParamField path="sid" type="string" required>
+  Session ID.
+</ParamField>
+
+<ParamField query="n" type="integer" default="6">
+  Number of soul quotes to sample.
+</ParamField>
+
+<ParamField query="use_llm" type="boolean" default="false">
+  When `true`, uses LLM-backed persona evaluation instead of template mode.
+</ParamField>
+
+### Response
+
+<ResponseField name="soul_quotes" type="object[]">
+  Array of soul agent records, each with `persona_id`, `feel`, `reason`, `comment`, `purchase_intent_7d`, and `source`.
+</ResponseField>
+
+---
+
+## GET /api/sandbox/session/{sid}/lifecycle
+
+Runs a Hawkes engagement lifecycle simulation for the session's current scenario state and returns the daily event cascade.
+
+<ParamField path="sid" type="string" required>
+  Session ID.
+</ParamField>
+
+<ParamField query="days" type="integer" default="14">
+  Number of days to simulate.
+</ParamField>
+
+### Response
+
+Returns a Hawkes result object with daily buckets of `impressions`, `likes`, `comments`, and `shares` for the simulated period.
+
+---
+
+## POST /api/sandbox/session/{sid}/undo
+
+Reverts the session to the previous snapshot. The undo stack is maintained for the lifetime of the server process.
+
+<ParamField path="sid" type="string" required>
+  Session ID.
+</ParamField>
+
+Returns the reverted session snapshot, or `404` if the session is not found.
+
+---
+
+## WebSocket: WS /ws/sandbox/{sid}
+
+Connect to `/ws/sandbox/{sid}` for a real-time patch-and-snapshot loop. Send JSON objects with the same fields as the `PATCH` body and receive session snapshots in return. The server echoes `{"error": "bad json"}` for malformed messages and `{"error": "session not found"}` if the session has expired.
+
+```json
+// Client → Server: patch message
+{ "total_budget": 150000 }
+
+// Server → Client: updated snapshot
+{
+  "session_id": "s-abc123",
+  "kpis": { "impressions": 980000, "roi": 2.14 },
+  "mode": "fast_approx"
+}
+```
+
+---
+
+## Code examples
+
+<CodeGroup>
+
+```bash cURL
+# 1. Create a session
+SESSION=$(curl -s -X POST http://localhost:8001/api/sandbox/session \
+  -H "Content-Type: application/json" \
+  -d '{
+    "creative": { "caption": "618 大促 · 全场买一送一" },
+    "total_budget": 100000,
+    "platform_alloc": { "douyin": 0.6, "xhs": 0.4 }
+  }' | python3 -c "import sys,json; print(json.load(sys.stdin)['session_id'])")
+
+echo "Session: $SESSION"
+
+# 2. Patch budget only (fast_approx)
+curl -s -X PATCH "http://localhost:8001/api/sandbox/session/$SESSION" \
+  -H "Content-Type: application/json" \
+  -d '{ "total_budget": 150000 }'
+
+# 3. Counterfactual: what if we flipped to XHS-only?
+curl -s -X POST "http://localhost:8001/api/sandbox/session/$SESSION/counterfactual" \
+  -H "Content-Type: application/json" \
+  -d '{ "platform_alloc": { "xhs": 1.0 } }'
+
+# 4. Undo last patch
+curl -s -X POST "http://localhost:8001/api/sandbox/session/$SESSION/undo"
+```
+
+```python Python
+import httpx
+
+BASE = "http://localhost:8001"
+
+# 1. Create session
+resp = httpx.post(f"{BASE}/api/sandbox/session", json={
+    "creative": {"caption": "618 大促 · 全场买一送一"},
+    "total_budget": 100_000,
+    "platform_alloc": {"douyin": 0.6, "xhs": 0.4},
+})
+resp.raise_for_status()
+sid = resp.json()["session_id"]
+
+# 2. Patch budget only (triggers fast_approx)
+patch = httpx.patch(f"{BASE}/api/sandbox/session/{sid}", json={
+    "total_budget": 150_000,
+})
+snap = patch.json()
+print(snap["mode"])    # "fast_approx"
+print(snap["kpis"])
+
+# 3. Explicit counterfactual vs. baseline
+cf = httpx.post(f"{BASE}/api/sandbox/session/{sid}/counterfactual", json={
+    "platform_alloc": {"xhs": 1.0},
+})
+data = cf.json()
+print(data["delta"])   # per-KPI absolute delta
+print(data["cate"])    # CATE for reached vs. unreached
+
+# 4. Get soul explanations for current state
+explain = httpx.post(f"{BASE}/api/sandbox/session/{sid}/explain?n=5")
+for soul in explain.json()["soul_quotes"]:
+    print(soul["feel"], "—", soul["reason"])
+```
+
+</CodeGroup>

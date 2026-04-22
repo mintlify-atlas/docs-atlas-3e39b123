@@ -1,0 +1,144 @@
+---
+title: "Oransim benchmark results and evaluation protocol"
+description: "Phase 1 benchmarks on 2,000 synthetic scenarios with R² for click, conversion, cascade lift, ROI, and retention — including honest reproducibility caveats."
+---
+
+Oransim's Phase 1 benchmarks are based on a fully synthetic corpus of 2,000 marketing scenarios, 100 event streams, and 50 OrancBench tasks. The numbers below measure how well the shipped models fit the generative assumptions of that corpus — not real-world marketing accuracy. Read the caveat below before interpreting the results.
+
+<Warning>
+  **Closed-loop evaluation** — the same synthetic data generator (`backend/scripts/gen_synthetic_data.py`) produces both the training splits and the held-out evaluation splits. These metrics measure *"does the model fit our generative assumptions"*, not external validity. For real marketing-decision accuracy you need either (a) an independent real-panel benchmark (OranAI Enterprise Edition uses proprietary real-world data) or (b) a public benchmark with out-of-distribution campaigns. OrancBench v0.5 (see below) is the planned path to the latter. Do not use these R² numbers to make purchasing decisions or to compare Oransim against tools evaluated on live campaign data.
+</Warning>
+
+## Phase 1 benchmark results
+
+The table below reports R² on the 10% held-out split (200 scenarios) of the 2,000-scenario synthetic corpus. The baseline is a linear regressor fitted on the same features.
+
+| Metric | R² (synthetic) | Baseline R² (linear) | Notes |
+|---|---|---|---|
+| `second_wave_click` | 0.30 | 0.18 | PRS quantile median |
+| `first_wave_conversion` | 0.33 | 0.21 | PRS quantile median |
+| `cascade_lift` | 0.39 | 0.25 | Second-wave mediator |
+| `roi_point_estimate` | 0.33 | 0.19 | Single-shot regression |
+| `retention_7d` | 0.29 | 0.17 | Longitudinal |
+
+### LightGBM baseline on held-out scenarios
+
+The shipped LightGBM quantile world model (`data/models/world_model_demo.pkl`) is evaluated separately on the 200 held-out scenarios from the 2,000-scenario corpus. R² per KPI:
+
+| KPI | R² (held-out) |
+|---|---|
+| Impressions | 0.88 |
+| Clicks | 0.79 |
+| Conversions | 0.71 |
+| Revenue | 0.75 |
+
+The LightGBM baseline consumes 23 features: 7 tabular columns (platform, niche, budget, budget bucket, KOL tier, KOL fan count, KOL engagement rate) and 16 PCA-reduced text-embedding dimensions derived from a deterministic caption per scenario. PCA components are baked into the pkl and applied at inference time.
+
+## Dataset
+
+<AccordionGroup>
+  <Accordion title="Synthetic corpus composition">
+    The benchmark corpus ships in `data/synthetic/` and `data/benchmarks/`.
+
+    | File | Rows | Size | Purpose |
+    |---|---|---|---|
+    | `scenarios_v0_1.jsonl` | 2,000 | 770 KB | World-model training + evaluation scenarios |
+    | `event_streams_v0_1.jsonl` | 100 × 14-day streams | 1.1 MB | Neural Hawkes training corpus |
+    | `orancbench_v0_1.jsonl` | 50 tasks | — | OrancBench v0.1 evaluation tasks |
+
+    Total shipped data: **2.3 MB**. The corpus is Apache-2.0 / CC0 — freely redistributable.
+  </Accordion>
+  <Accordion title="Data generating process">
+    All records are produced by `backend/scripts/gen_synthetic_data.py` with seed 42. No real KOL, note, user, or brand data enters the pipeline. Distributions are calibrated against published aggregate statistics from the Chinese creator economy.
+
+    | Artefact | Generation method | Distributional basis |
+    |---|---|---|
+    | KOL demographics | IPF-calibrated sampling | Published Chinese creator-economy aggregates |
+    | KOL fan counts | Log-normal per niche | Industry-reported niche-level creator tier distributions |
+    | KOL engagement rates | Beta per niche | Industry-reported engagement benchmarks |
+    | Notes (text + metrics) | Template-filling + KOL linkage | Aggregate note-per-day + engagement-rate priors |
+    | Training scenarios | Budget × KOL × niche sampling + Hill saturation + fatigue | `apply_budget_curves()` + stochastic noise |
+    | Event streams | Hawkes-like self-exciting point process | Calibrated to 14-day engagement envelope |
+
+    Reproduce the corpus exactly:
+
+    ```bash
+    python -m backend.scripts.gen_synthetic_data \
+        --out data/synthetic --seed 42 \
+        --n-kols 200 --n-notes 500 --n-scenarios 2000 --n-streams 100
+    ```
+
+    Identical seed produces byte-identical output.
+  </Accordion>
+  <Accordion title="Data card reference">
+    Full dataset documentation is in `data/models/data_card.md`. Key limitations documented there:
+
+    - **No real-instance fidelity** — the corpus matches published aggregate statistics, not real individual campaigns.
+    - **Chinese-market bias** — XHS-focused priors; global deployment requires platform-specific `DataProvider`s and recalibration.
+    - **Text-only modality** — no image or video creative embeddings (multimodal generation planned for v0.5).
+    - **No adversarial examples** — fraud, bots, and brand-safety edge cases are not modelled.
+    - **Stationary distributions** — no temporal drift; real creator economies shift month-over-month.
+  </Accordion>
+</AccordionGroup>
+
+## Reproducing the benchmarks
+
+<Steps>
+  <Step title="Clone and install">
+    ```bash
+    git clone https://github.com/OranAi-Ltd/oransim.git
+    cd oransim
+    pip install -e '.[dev]'
+    ```
+  </Step>
+  <Step title="Regenerate the synthetic corpus (optional)">
+    The corpus ships in the repository. To regenerate from scratch with the same seed:
+
+    ```bash
+    python -m backend.scripts.gen_synthetic_data \
+        --out data/synthetic --seed 42 \
+        --n-kols 200 --n-notes 500 --n-scenarios 2000 --n-streams 100
+    ```
+  </Step>
+  <Step title="Run the LightGBM evaluation">
+    Use the shipped pkl against the held-out split under `data/synthetic/scenarios_v0_1.jsonl`. The train/test split is the last 10% of the 2,000 scenarios (200 rows, deterministic given seed 42).
+
+    ```bash
+    # With the API running in mock mode (no key required)
+    LLM_MODE=mock python -m uvicorn oransim.api:app --port 8001 &
+    curl -s http://localhost:8001/api/v2/world_model/predict?model=lightgbm_quantile \
+        -H "Content-Type: application/json" \
+        -d @data/benchmarks/orancbench_v0_1.jsonl
+    ```
+  </Step>
+  <Step title="Review benchmark outputs">
+    Evaluation results are written to `data/benchmarks/`. See `data/models/data_card.md` for the full schema and versioning history.
+  </Step>
+</Steps>
+
+## OrancBench v0.5 plan
+
+The Phase 1 numbers above are over synthetic scenarios. OrancBench v0.5 (planned for Q4 2026–Q1 2027) introduces three causal-native task families that the LightGBM factual baseline cannot win by construction:
+
+<AccordionGroup>
+  <Accordion title="Confounded treatment task">
+    The generator introduces a deliberate `budget ↔ kol_tier` correlation — higher budgets are assigned to higher-tier KOLs. The evaluation metric is counterfactual MAE under `do(budget=X, kol_tier=nano)`. LightGBM learns the spurious correlation and fails; the CausalTransformer's HSIC balancing + per-arm head estimates the actual CATE.
+  </Accordion>
+  <Accordion title="CATE heterogeneity task">
+    Per-arm treatment effect varies with covariates: high-engagement KOLs are budget-insensitive, low-engagement KOLs are highly sensitive. The metric is per-segment CATE R². LightGBM computes factual means — noisy when differenced; the CausalTransformer's per-arm head models CATE directly.
+  </Accordion>
+  <Accordion title="Temporal intervention task">
+    The task is `do(mute_at_min=day_3)` rollouts where boosting stops mid-campaign. The metric is per-day forecast MAE. ParametricHawkes uses fixed exponential kernels and performs poorly on sharp policy changes; CausalNeuralHawkes's attention-over-history adapts.
+  </Accordion>
+</AccordionGroup>
+
+<Info>
+  Pretrained weights for the CausalTransformer and CausalNeuralHawkes are tied to OrancBench v0.5. Weights will not be released before the benchmark demonstrates ≥ 2× improvement over baselines on at least two of the three causal task families. See [ROADMAP.md](https://github.com/OranAi-Ltd/oransim/blob/main/ROADMAP.md) for the full v0.5 plan.
+</Info>
+
+## Further reading
+
+- `data/models/data_card.md` — dataset versioning, schema, and ethical considerations
+- `data/models/model_card.md` — model versioning and intended use
+- `docs/en/benchmarks/` — full evaluation protocol (in progress)
+- [ROADMAP.md](https://github.com/OranAi-Ltd/oransim/blob/main/ROADMAP.md) — OrancBench v0.5 design and pretrained-weight release criteria

@@ -1,0 +1,437 @@
+---
+title: "POST /api/predict — run a campaign prediction"
+description: "POST /api/predict accepts creative, budget, and platform allocation and returns up to 19 schemas: KPIs, counterfactuals, soul feedback, and a verdict."
+---
+
+`POST /api/predict` is the core simulation endpoint. It runs the full Oransim pipeline — world model impression estimation, statistical agent simulation, Hawkes lifecycle diffusion, optional LLM soul personas, cross-platform reach de-duplication, and causal SCM evaluation — and returns a structured prediction across 14–19 schemas. For long-running requests (LLM souls + discourse + 90-day brand memory can take 2–5 minutes), the response streams whitespace keepalive bytes until the JSON payload is ready, so standard `fetch().json()` clients need no changes.
+
+## Endpoints at a glance
+
+| Method | Path | Description |
+|--------|------|-------------|
+| `POST` | `/api/predict` | Full prediction pipeline (async, streaming keepalive) |
+| `POST` | `/api/predict_v1` | CCG-routed variant with per-node timing trace and automatic caching |
+| `POST` | `/api/predict_v1/intervene` | Pearl `do()`-operator at graph level |
+| `GET` | `/api/dag` | Returns the 64-node causal graph with intervenable nodes |
+| `GET` | `/api/platforms` | Lists available platform adapters with CPM and cold-start metadata |
+| `WS` | `/ws/sandbox/{sid}` | WebSocket streaming for live sandbox sessions |
+
+---
+
+## POST /api/predict
+
+### Request body
+
+<ParamField body="creative" type="object" required>
+  Creative asset to simulate. Maps to `CreativeInput`.
+
+  <Expandable title="creative fields">
+    <ParamField body="creative.caption" type="string" required>
+      Ad copy / caption text. Embedded via the Universal Embedding Bus and used for KOL content-match scoring, soul persona evaluation, and the world model's text features.
+    </ParamField>
+    <ParamField body="creative.duration_sec" type="number" default="15.0">
+      Video duration in seconds. Affects retention curves on short-video platforms (TikTok duration half-life: 42 s; Douyin: similar).
+    </ParamField>
+    <ParamField body="creative.visual_style" type="string" default="bright">
+      Visual style descriptor (e.g. `"bright"`, `"dark"`, `"minimalist"`). Used by the soul agent prompt as qualitative context.
+    </ParamField>
+    <ParamField body="creative.music_mood" type="string" default="upbeat">
+      Music mood descriptor. Passed to soul persona prompts for emotional response modelling.
+    </ParamField>
+    <ParamField body="creative.has_celeb" type="boolean" default="false">
+      Whether the creative features a celebrity. Adds a KOL credibility boost to the agent layer's click-probability prior.
+    </ParamField>
+  </Expandable>
+</ParamField>
+
+<ParamField body="total_budget" type="number" default="50000">
+  Total campaign budget in CNY. Capped at 10,000,000,000 (1×10¹⁰). Hill saturation and frequency-fatigue curves are applied per platform when the budget is split across `platform_alloc`.
+</ParamField>
+
+<ParamField body="platform_alloc" type="object" default='{"douyin": 0.6, "xhs": 0.4}'>
+  Budget allocation fractions per platform. Values must sum to 1.0. Accepted keys: `xhs`, `tiktok`, `douyin`, `instagram`, `youtube_shorts`.
+</ParamField>
+
+<ParamField body="audience_age_buckets" type="integer[]">
+  Age bucket indices to restrict the simulated audience. `null` means no filter (full population).
+</ParamField>
+
+<ParamField body="audience_gender" type="integer">
+  Gender index filter. `null` means no filter.
+</ParamField>
+
+<ParamField body="audience_city_tiers" type="integer[]">
+  City-tier indices (1 = tier-1, 3 = tier-3+). `null` means all tiers.
+</ParamField>
+
+<ParamField body="kol_niche" type="string">
+  KOL niche shorthand used to select the primary KOL from the pool. Accepted values: `food`, `beauty`, `mom`, `tech`, `fashion`, `fitness`, `finance`, `travel`.
+</ParamField>
+
+<ParamField body="use_llm" type="boolean" default="false">
+  When `true`, upgrades the top-K agents to LLM-backed soul personas (Park et al. 2023 Generative Agents style). Each persona receives the full creative + KOL context and returns a structured JSON with `will_click`, `reason`, `comment`, `feel`, and `purchase_intent_7d`. Adds non-determinism and latency; use `n_souls` to control scope.
+</ParamField>
+
+<ParamField body="llm_calibrate" type="boolean" default="true">
+  When `use_llm=true`, rescales aggregate KPIs using a Voronoi-weighted LLM→statistical calibration factor derived from the soul pool's decisions.
+</ParamField>
+
+<ParamField body="n_souls" type="integer" default="50">
+  Number of soul agents to sample. Range: 0–1000. Capped at runtime by the loaded soul pool size.
+</ParamField>
+
+<ParamField body="lifecycle_days" type="integer" default="14">
+  Number of days for the Hawkes engagement lifecycle simulation. Range: 1–60.
+</ParamField>
+
+<ParamField body="today" type="string">
+  ISO 8601 date string (e.g. `"2026-04-22"`) used to apply holiday and seasonal context. Defaults to the server's current date.
+</ParamField>
+
+<ParamField body="daypart" type="string" default="auto">
+  Time-of-day segment for the impression simulation. One of: `morning`, `noon`, `afternoon`, `evening`, `late`, `auto`. `auto` uses the current server hour.
+</ParamField>
+
+<ParamField body="weather_temp_c" type="number" default="20.0">
+  Ambient temperature in Celsius. Used by the macro context agent as a seasonal demand signal.
+</ParamField>
+
+<ParamField body="rainy" type="boolean" default="false">
+  Whether the weather is rainy. Combined with `weather_temp_c` in the macro summary.
+</ParamField>
+
+<ParamField body="sentiment" type="string" default="neutral">
+  Baseline market sentiment passed to the SCM. One of: `positive`, `neutral`, `negative`.
+</ParamField>
+
+<ParamField body="cross_platform_overlap" type="number" default="0.25">
+  Expected audience overlap fraction between platforms when `enable_crossplat=true`. Used to compute unique reach and cannibalization.
+</ParamField>
+
+<ParamField body="enable_crossplat" type="boolean" default="true">
+  Enable cross-platform unique reach and cannibalization analysis when `platform_alloc` has more than one platform.
+</ParamField>
+
+<ParamField body="enable_discourse" type="boolean" default="false">
+  Enable LLM comment-section discourse simulation as an SCM mediator (L6→L7 edge). Affects CTR and CVR through `second_wave_click_delta`.
+</ParamField>
+
+<ParamField body="discourse_n_comments" type="integer" default="15">
+  Number of comment agents in the discourse simulation. Range: 0–200.
+</ParamField>
+
+<ParamField body="enable_brand_memory" type="boolean" default="false">
+  Enable longitudinal brand preference simulation over `brand_memory_days`. Returns a daily brand-equity timeline.
+</ParamField>
+
+<ParamField body="brand_memory_days" type="integer" default="90">
+  Number of days to simulate brand memory accumulation. Range: 1–365.
+</ParamField>
+
+<ParamField body="enable_recsys_rl" type="boolean" default="false">
+  Enable platform recommender-system RL loop simulation (cold-start → breakout dynamics).
+</ParamField>
+
+<ParamField body="enable_groupchat" type="boolean" default="false">
+  Enable multi-turn LLM group chat simulation (Sunstein 2017 group polarization). Feeds back into CTR/CVR as an SCM mediator alongside discourse.
+</ParamField>
+
+<ParamField body="groupchat_n_agents" type="integer" default="12">
+  Number of agents participating in the group chat. Range: 2–50.
+</ParamField>
+
+<ParamField body="groupchat_n_rounds" type="integer" default="4">
+  Number of conversation rounds in the group chat. Range: 1–20.
+</ParamField>
+
+<ParamField body="own_brand" type="string">
+  Your brand name, used for the competitive analysis schema (T1-A3, T3-A6).
+</ParamField>
+
+<ParamField body="category" type="string">
+  Product category, used for brand-level competitive context in schema outputs.
+</ParamField>
+
+<ParamField body="competitors" type="string[]">
+  List of competitor brand names. When provided, enables the LLM-backed competitive landscape call (T1-A3).
+</ParamField>
+
+<ParamField body="target_niches" type="string[]">
+  KOL niche preferences for the ILP KOL portfolio optimizer (T2-A1).
+</ParamField>
+
+<ParamField body="enable_kol_ilp" type="boolean" default="true">
+  Enable the integer linear programming KOL portfolio optimizer.
+</ParamField>
+
+<ParamField body="enable_search_elasticity" type="boolean" default="true">
+  Enable the search elasticity schema (T3-A6): measures incremental brand search lift from the campaign.
+</ParamField>
+
+### Response structure
+
+A single `/api/predict` call returns an object with the following top-level keys. Depending on which feature flags are enabled, the `schema_outputs` block contains 14–19 nested schemas.
+
+<ResponseField name="scenario_summary" type="object">
+  Echo of the resolved scenario parameters after macro expansion.
+
+  <Expandable title="fields">
+    <ResponseField name="scenario_summary.creative_id" type="string">Resolved creative identifier.</ResponseField>
+    <ResponseField name="scenario_summary.caption" type="string">Creative caption used in the simulation.</ResponseField>
+    <ResponseField name="scenario_summary.total_budget" type="number">Effective total budget in CNY.</ResponseField>
+    <ResponseField name="scenario_summary.platform_alloc" type="object">Budget allocation fractions per platform.</ResponseField>
+  </Expandable>
+</ResponseField>
+
+<ResponseField name="kpis" type="object">
+  Aggregate KPIs across all platforms, rounded to 4 decimal places.
+
+  <Expandable title="fields">
+    <ResponseField name="kpis.impressions" type="number">Total estimated impressions.</ResponseField>
+    <ResponseField name="kpis.clicks" type="number">Total estimated clicks.</ResponseField>
+    <ResponseField name="kpis.conversions" type="number">Total estimated conversions.</ResponseField>
+    <ResponseField name="kpis.cost" type="number">Effective spend in CNY.</ResponseField>
+    <ResponseField name="kpis.revenue" type="number">Estimated revenue in CNY.</ResponseField>
+    <ResponseField name="kpis.ctr" type="number">Click-through rate (clicks / impressions).</ResponseField>
+    <ResponseField name="kpis.cvr" type="number">Conversion rate (conversions / clicks).</ResponseField>
+    <ResponseField name="kpis.roi" type="number">Return on investment ((revenue − cost) / cost).</ResponseField>
+  </Expandable>
+</ResponseField>
+
+<ResponseField name="per_platform" type="object">
+  KPIs broken down per platform key (e.g. `xhs`, `douyin`). Each value has the same shape as `kpis`.
+</ResponseField>
+
+<ResponseField name="macro" type="object">
+  Macro context summary — holiday flags, weather, daypart, and optional LLM calibration factor.
+</ResponseField>
+
+<ResponseField name="soul_quotes" type="object[]">
+  Array of soul agent records. Each entry includes `persona_id`, `feel`, `reason`, `comment`, `purchase_intent_7d`, and `source` (`"template"` or `"llm"`).
+</ResponseField>
+
+<ResponseField name="predicted_sentiment" type="object">
+  Derived sentiment aggregated from soul feel tallies without an additional LLM call.
+
+  <Expandable title="fields">
+    <ResponseField name="predicted_sentiment.sentiment_distribution" type="object">Fractions for `positive`, `neutral`, and `negative` sentiment.</ResponseField>
+    <ResponseField name="predicted_sentiment.net_sentiment_score" type="number">Polarity-weighted net sentiment, range −1 to +1.</ResponseField>
+    <ResponseField name="predicted_sentiment.high_intent_pct" type="number">Fraction of souls with `purchase_intent_7d` ≥ 0.6.</ResponseField>
+    <ResponseField name="predicted_sentiment.avg_purchase_intent_7d" type="number">Mean 7-day purchase intent across the soul pool.</ResponseField>
+    <ResponseField name="predicted_sentiment.feel_breakdown" type="object">Raw counts per feel category (购买冲动, 心动, 好奇, 无感, 厌恶).</ResponseField>
+    <ResponseField name="predicted_sentiment.key_opinion_themes" type="object[]">Top 6 emergent reason themes, each with `theme` and `count`.</ResponseField>
+  </Expandable>
+</ResponseField>
+
+<ResponseField name="lifecycle" type="object">
+  14-day (or `lifecycle_days`-day) Hawkes engagement cascade — daily buckets of impressions, likes, comments, and shares.
+</ResponseField>
+
+<ResponseField name="dag" type="object">
+  Snapshot of the 64-node causal graph at prediction time, identical to the response from `GET /api/dag`.
+</ResponseField>
+
+<ResponseField name="extras" type="object">
+  Optional schema blocks enabled by feature flags: `cross_platform`, `recsys_rl`, `discourse`, `group_chat`, `world_model_prediction`, `verdict`, `brand_memory`, `mediator_impact`.
+</ResponseField>
+
+<ResponseField name="schema_outputs" type="object">
+  Full set of 14–19 named schema blocks. See the README schemas section for the complete list: `total_kpis`, `per_platform`, `per_kol`, `diffusion_curve`, `cate`, `counterfactual`, `soul_feedback`, `group_chat`, `discourse`, `final_report`, `verdict`, `kol_optimizer`, `kol_content_match`, `tag_lift`, `mediator_impact`, `brand_memory`, `sandbox_snapshot`, `audit_trace`, `benchmark`.
+</ResponseField>
+
+---
+
+## POST /api/predict_v1
+
+The CCG-routed variant of the prediction endpoint. Accepts the same `PredictRequest` body as `/api/predict` but executes the pipeline through the Computation-Computation Graph (CCG), which provides per-node timing observability and automatic result caching across repeated calls with the same inputs.
+
+### Additional response fields
+
+<ResponseField name="graph" type="object">
+  The CCG graph structure used for this run, including node dependencies.
+</ResponseField>
+
+<ResponseField name="trace" type="object">
+  Per-node execution timing in milliseconds. Useful for identifying bottlenecks when profiling a scenario.
+</ResponseField>
+
+<ResponseField name="ueb_stats" type="object">
+  Learning statistics from the Universal Embedding Bus, including cache hit rates.
+</ResponseField>
+
+---
+
+## POST /api/predict_v1/intervene
+
+Applies Pearl's `do()`-operator at the graph level. Use this to fix one or more intermediate nodes to a pre-computed value and re-run only the downstream subgraph. For example, fixing `impression` to an externally observed value invalidates the `kpi` and `hawkes` cache entries and reruns prediction under that intervention.
+
+### Request body
+
+<ParamField body="base" type="object" required>
+  A complete `PredictRequest` defining the baseline scenario.
+</ParamField>
+
+<ParamField body="do" type="object" required>
+  A map of node names to their intervened values. Example: `{"impression": <ImpressionResult>}`. Supported intervenable nodes are listed in the `intervenable: true` field of `GET /api/dag`.
+</ParamField>
+
+### Additional response fields
+
+<ResponseField name="intervened_nodes" type="string[]">
+  List of node names that were fixed by the `do()` operator in this run.
+</ResponseField>
+
+---
+
+## GET /api/dag
+
+Returns the full 64-node, 117-edge causal graph as a JSON object. Each node entry includes its name, description, whether it is intervenable via `do()`, and its causal parents.
+
+```bash
+curl http://localhost:8001/api/dag
+```
+
+---
+
+## GET /api/platforms
+
+Returns the platform registry with CPM (in CNY) and cold-start duration for each supported platform.
+
+```bash
+curl http://localhost:8001/api/platforms
+```
+
+**Example response:**
+
+```json
+{
+  "xhs": { "cpm": 12.5, "cold_start_days": 1.0 },
+  "douyin": { "cpm": 9.0, "cold_start_days": 0.5 },
+  "tiktok": { "cpm": 8.7, "cold_start_days": 0.4 }
+}
+```
+
+---
+
+## WebSocket: WS /ws/sandbox/{sid}
+
+<Note>
+  This WebSocket path is for live sandbox sessions, not for streaming a single prediction. For single-prediction keepalive streaming, use `POST /api/predict` directly — it already streams whitespace bytes and delivers the final JSON payload.
+</Note>
+
+Open a WebSocket connection to `/ws/sandbox/{sid}` where `{sid}` is an active sandbox session ID (created via `POST /api/sandbox/session`). Send JSON patch messages and receive updated session snapshots in real time.
+
+```json
+// Send a patch
+{ "total_budget": 120000 }
+
+// Receive a session snapshot
+{ "session_id": "abc123", "kpis": { ... }, "mode": "fast_approx" }
+```
+
+The server closes the socket cleanly on disconnect; reconnect is handled by the client.
+
+---
+
+## Code examples
+
+<CodeGroup>
+
+```bash cURL
+curl -s -X POST http://localhost:8001/api/predict \
+  -H "Content-Type: application/json" \
+  -d '{
+    "creative": {
+      "caption": "春季新品限定 · 超燃开箱 · 快来抢！",
+      "duration_sec": 22,
+      "visual_style": "bright",
+      "music_mood": "upbeat",
+      "has_celeb": false
+    },
+    "total_budget": 80000,
+    "platform_alloc": { "douyin": 0.55, "xhs": 0.45 },
+    "kol_niche": "beauty",
+    "n_souls": 30,
+    "use_llm": false,
+    "lifecycle_days": 14,
+    "enable_crossplat": true
+  }'
+```
+
+```python Python
+import httpx
+
+payload = {
+    "creative": {
+        "caption": "春季新品限定 · 超燃开箱 · 快来抢！",
+        "duration_sec": 22,
+        "visual_style": "bright",
+        "music_mood": "upbeat",
+        "has_celeb": False,
+    },
+    "total_budget": 80_000,
+    "platform_alloc": {"douyin": 0.55, "xhs": 0.45},
+    "kol_niche": "beauty",
+    "n_souls": 30,
+    "use_llm": False,
+    "lifecycle_days": 14,
+    "enable_crossplat": True,
+}
+
+# /api/predict streams keepalive whitespace — use a long timeout
+with httpx.Client(timeout=300) as client:
+    resp = client.post("http://localhost:8001/api/predict", json=payload)
+    resp.raise_for_status()
+    result = resp.json()
+
+print(result["kpis"])
+print(result["predicted_sentiment"]["net_sentiment_score"])
+```
+
+</CodeGroup>
+
+### Using the do()-operator (predict_v1/intervene)
+
+<CodeGroup>
+
+```bash cURL
+curl -s -X POST http://localhost:8001/api/predict_v1/intervene \
+  -H "Content-Type: application/json" \
+  -d '{
+    "base": {
+      "creative": { "caption": "618 大促 · 全场五折" },
+      "total_budget": 100000,
+      "platform_alloc": { "xhs": 1.0 }
+    },
+    "do": {
+      "impression": { "total_impressions": 500000, "platform": "xhs" }
+    }
+  }'
+```
+
+```python Python
+import httpx
+
+payload = {
+    "base": {
+        "creative": {"caption": "618 大促 · 全场五折"},
+        "total_budget": 100_000,
+        "platform_alloc": {"xhs": 1.0},
+    },
+    "do": {
+        "impression": {"total_impressions": 500_000, "platform": "xhs"}
+    },
+}
+
+resp = httpx.post(
+    "http://localhost:8001/api/predict_v1/intervene",
+    json=payload,
+    timeout=120,
+)
+resp.raise_for_status()
+data = resp.json()
+print(data["intervened_nodes"])  # ['impression']
+print(data["kpis"])
+```
+
+</CodeGroup>

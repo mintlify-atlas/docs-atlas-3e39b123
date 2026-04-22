@@ -1,80 +1,132 @@
 ---
-title: "Quickstart"
-description: "Start building awesome documentation in minutes"
+title: "Get started with Oransim"
+description: "Install Oransim, start the backend in mock or API mode, run the frontend, and make your first POST /api/predict call in under 60 seconds."
 ---
 
-## Get started in three steps
+Oransim runs entirely on Python 3.10+ with no cloud dependency required. Mock mode gives you a fully working simulation engine with deterministic stub responses — no API key needed. Switch to API mode to unlock LLM-backed soul agent personas, real creative evaluation, and group-chat discourse.
 
-Get your documentation site running locally and make your first customization.
+<Note>
+  **Python 3.10 or later is required.** Install the base package for the LightGBM world model and parametric Hawkes diffusion. Add `[ml]` extras for the Causal Transformer and Neural Hawkes research stack (requires PyTorch).
+</Note>
 
-### Step 1: Set up your local environment
+## Installation
 
-<AccordionGroup>
-  <Accordion icon="copy" title="Clone your docs locally">
-    During the onboarding process, you created a GitHub repository with your docs content if you didn't already have one. You can find a link to this repository in your [dashboard](https://dashboard.mintlify.com).
-    
-    To clone the repository locally so that you can make and preview changes to your docs, follow the [Cloning a repository](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository) guide in the GitHub docs.
-  </Accordion>
-  <Accordion icon="rectangle-terminal" title="Start the preview server">
-    1. Install the Mintlify CLI: `npm i -g mint`
-    2. Navigate to your docs directory and run: `mint dev`
-    3. Open `http://localhost:3000` to see your docs live!
-    
-    <Tip>Your preview updates automatically as you edit files.</Tip>
-  </Accordion>
-</AccordionGroup>
+<Steps>
+  <Step title="Clone the repository">
+    ```bash
+    git clone https://github.com/OranAi-Ltd/oransim.git
+    cd oransim
+    ```
+  </Step>
+  <Step title="Install the package">
+    <CodeGroup>
+      ```bash Base install
+      pip install -e '.[dev]'
+      ```
+      ```bash With ML research stack (requires PyTorch)
+      pip install -e '.[dev,ml]'
+      ```
+    </CodeGroup>
+  </Step>
+  <Step title="Start the backend in mock mode">
+    Mock mode returns deterministic stub responses — good for CI and first exploration. No API key required.
 
-### Step 2: Deploy your changes
+    ```bash
+    LLM_MODE=mock python -m uvicorn oransim.api:app --port 8001
+    ```
 
-<AccordionGroup>
-  <Accordion icon="github" title="Install our GitHub app">
-    Install the Mintlify GitHub app from your [dashboard](https://dashboard.mintlify.com/settings/organization/github-app).
-    
-    Our GitHub app automatically deploys your changes to your docs site, so you don't need to manage deployments yourself.
-</Accordion>
-<Accordion icon="palette" title="Update your site name and colors">
-    For a first change, let's update the name and colors of your docs site.
+    <Warning>
+      **Run a single worker only.** Oransim stores its runtime state (agent population, world model, Embedding Bus indexes, brand-memory cache) in process-local singletons. Setting `WEB_CONCURRENCY`, `WORKERS`, or `UVICORN_WORKERS` to 2 or more triggers a startup warning — each extra worker holds its own independent copy of the ~GB runtime state, and sandbox/brand-memory/UEB state will diverge across requests.
+    </Warning>
+  </Step>
+  <Step title="Open the frontend">
+    ```bash
+    python -m http.server 8090 --directory frontend
+    ```
+    Open `http://localhost:8090`, click **⚡ 极速**, then **🚀 Predict** to run your first simulation.
+  </Step>
+  <Step title="Make your first API call">
+    ```bash
+    curl -X POST http://localhost:8001/api/predict \
+      -H "Content-Type: application/json" \
+      -d '{
+        "creative": {"caption": "春季新品种草 · 轻盈保湿精华"},
+        "total_budget": 50000,
+        "platform_alloc": {"xhs": 1.0}
+      }'
+    ```
+    The response includes `total_kpis` with P35/P50/P65 confidence bands, a `verdict` (greenlight/optimize/kill), and up to 19 structured output schemas.
+  </Step>
+</Steps>
 
-    1. Open `docs.json` in your editor.
-    2. Change the `"name"` field to your project name.
-    3. Update the `"colors"` to match your brand.
-    4. Save and see your changes instantly at `http://localhost:3000`.
+## Switch to API mode
 
-    <Tip>Try changing the primary color to see an immediate difference!</Tip>
-  </Accordion>
-</AccordionGroup>
+To unlock real LLM soul agent personas, set `LLM_MODE=api` and provide a key:
 
-### Step 3: Go live
+<CodeGroup>
+  ```bash OpenAI
+  LLM_MODE=api \
+  LLM_API_KEY=sk-xxxxx \
+  LLM_MODEL=gpt-4o-mini \
+  python -m uvicorn oransim.api:app --port 8001
+  ```
+  ```bash Anthropic
+  LLM_MODE=api \
+  LLM_PROVIDER=anthropic \
+  LLM_API_KEY=sk-ant-xxxxx \
+  LLM_MODEL=claude-sonnet-4-6 \
+  python -m uvicorn oransim.api:app --port 8001
+  ```
+  ```bash DeepSeek (OpenAI-compat)
+  LLM_MODE=api \
+  LLM_BASE_URL=https://api.deepseek.com/v1 \
+  LLM_API_KEY=sk-xxxxx \
+  LLM_MODEL=deepseek-chat \
+  python -m uvicorn oransim.api:app --port 8001
+  ```
+</CodeGroup>
 
-<Accordion icon="rocket" title="Publish your docs">
-  1. Commit and push your changes.
-  2. Your docs will update and be live in moments!
-</Accordion>
+See [LLM provider configuration](/guides/llm-providers) for the full provider list.
+
+## Inspect the causal graph
+
+Every prediction is traceable back through the 64-node causal graph:
+
+```bash
+curl http://localhost:8001/api/graph/inspect
+```
+
+This returns the full structural causal model in JSON — nodes, edges, intervenable nodes, and SCC condensation metadata.
+
+## Environment variables reference
+
+| Variable | Default | Description |
+|---|---|---|
+| `LLM_MODE` | `mock` | `mock` for offline deterministic responses; `api` to call a real LLM |
+| `LLM_PROVIDER` | `openai` | Provider format: `openai`, `anthropic`, `gemini`, `qwen` |
+| `LLM_BASE_URL` | `https://api.openai.com/v1` | OpenAI-compatible base endpoint |
+| `LLM_API_KEY` | (unset) | API key for the configured provider |
+| `LLM_MODEL` | `gpt-5.4` | Model identifier |
+| `LLM_STREAM` | `1` | Stream responses when possible |
+| `LLM_CONCURRENCY` | `15` | Max parallel LLM requests |
+| `LLM_TIMEOUT` | `15` | Timeout per LLM call in seconds |
+| `SOUL_POOL_N` | `100` | Number of LLM persona agents to instantiate |
+| `POP_SIZE` | `100000` | Virtual consumer population size (minimum 10,000) |
+| `PORT` | `8001` | Backend API port |
 
 ## Next steps
 
-Now that you have your docs running, explore these key features:
-
 <CardGroup cols={2}>
-
-<Card title="Write Content" icon="pen-to-square" href="/essentials/markdown">
-  Learn MDX syntax and start writing your documentation.
-</Card>
-
-<Card title="Customize style" icon="palette" href="/essentials/settings">
-  Make your docs match your brand perfectly.
-</Card>
-
-<Card title="Add code examples" icon="square-code" href="/essentials/code">
-  Include syntax-highlighted code blocks.
-</Card>
-
-<Card title="API documentation" icon="code" href="/api-reference/introduction">
-  Auto-generate API docs from OpenAPI specs.
-</Card>
-
+  <Card title="Core concepts" icon="brain" href="/concepts">
+    Understand the SCM, do()-operator, counterfactual heads, and agent population.
+  </Card>
+  <Card title="Run counterfactuals" icon="code-branch" href="/guides/counterfactuals">
+    Swap KOLs, reallocate budget, and run post-mortem attribution.
+  </Card>
+  <Card title="LLM providers" icon="microchip" href="/guides/llm-providers">
+    Connect OpenAI, Anthropic, Gemini, Qwen, or any OpenAI-compatible gateway.
+  </Card>
+  <Card title="API reference" icon="code" href="/api/predict">
+    Full reference for POST /api/predict and all output schemas.
+  </Card>
 </CardGroup>
-
-<Note>
-  **Need help?** See our [full documentation](https://mintlify.com/docs) or join our [community](https://mintlify.com/community).
-</Note>

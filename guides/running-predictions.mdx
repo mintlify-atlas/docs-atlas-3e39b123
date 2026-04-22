@@ -1,0 +1,246 @@
+---
+title: "Run your first campaign prediction with Oransim"
+description: "Send a POST /api/predict request with creative, budget, platform allocation, and KOL list, then interpret the 14-19 output schemas returned."
+---
+
+A prediction in Oransim runs your campaign inputs through a 64-node causal graph, an IPF-calibrated agent population, a Hawkes diffusion model, and (optionally) LLM-backed soul personas — returning a structured JSON response with up to 19 output schemas covering KPIs, per-platform breakdowns, diffusion curves, sentiment analysis, counterfactuals, and an executive verdict.
+
+## Anatomy of a prediction request
+
+Every prediction starts with a `POST /api/predict` call. The request body is a `PredictRequest` object with the following key sections:
+
+<AccordionGroup>
+  <Accordion title="creative — your ad content">
+    Describes the creative asset being evaluated. The `caption` drives the text embedding used by the world model and soul agents.
+
+    ```json
+    "creative": {
+      "caption": "春日护肤新品 · 敏感肌专属修护精华，15天可见亮肤效果",
+      "duration_sec": 30,
+      "visual_style": "bright",
+      "music_mood": "upbeat",
+      "has_celeb": false
+    }
+    ```
+  </Accordion>
+  <Accordion title="budget and platform allocation">
+    `total_budget` is the campaign spend in CNY. `platform_alloc` is a map of platform keys to fractional allocations that must sum to `1.0`. Supported platforms: `xhs`, `douyin`, `tiktok`, `instagram`, `youtube`.
+
+    ```json
+    "total_budget": 100000,
+    "platform_alloc": {"xhs": 0.6, "douyin": 0.4}
+    ```
+  </Accordion>
+  <Accordion title="audience filters">
+    Optional filters applied to the virtual population before impression simulation. All are optional — omit to use the full population.
+
+    ```json
+    "audience_age_buckets": [2, 3],
+    "audience_gender": 1,
+    "audience_city_tiers": [1, 2],
+    "kol_niche": "beauty"
+    ```
+  </Accordion>
+  <Accordion title="use_llm and soul agents">
+    Set `use_llm: true` to activate LLM-decider mode for soul personas. Each persona receives the full creative context and returns a structured decision. `n_souls` caps how many are sampled for this request (max `1000`, further capped by `SOUL_POOL_N`).
+
+    ```json
+    "use_llm": true,
+    "n_souls": 30
+    ```
+  </Accordion>
+  <Accordion title="feature toggles">
+    Enable optional simulation modules:
+
+    | Flag | Default | Effect |
+    |---|---|---|
+    | `enable_crossplat` | `true` | Unique reach + cannibalization across platforms |
+    | `enable_discourse` | `false` | LLM comment debate as SCM mediator |
+    | `enable_brand_memory` | `false` | 90-day longitudinal brand lift |
+    | `enable_recsys_rl` | `false` | Platform recommendation RL loop simulation |
+    | `enable_groupchat` | `false` | Multi-turn LLM group chat (Sunstein 2017 polarization) |
+    | `enable_kol_ilp` | `true` | Integer-linear KOL mix optimizer |
+    | `enable_search_elasticity` | `true` | Tag/search elasticity scoring |
+  </Accordion>
+</AccordionGroup>
+
+## Full curl example
+
+```bash
+curl -s -X POST http://localhost:8001/api/predict \
+  -H "Content-Type: application/json" \
+  -d '{
+    "creative": {
+      "caption": "春日护肤新品 · 敏感肌专属修护精华，15天可见亮肤效果",
+      "duration_sec": 30,
+      "visual_style": "bright",
+      "music_mood": "upbeat",
+      "has_celeb": false
+    },
+    "total_budget": 100000,
+    "platform_alloc": {"xhs": 0.6, "douyin": 0.4},
+    "kol_niche": "beauty",
+    "audience_age_buckets": [2, 3],
+    "audience_gender": 1,
+    "use_llm": false,
+    "n_souls": 50,
+    "lifecycle_days": 14,
+    "daypart": "auto",
+    "weather_temp_c": 22.0,
+    "rainy": false,
+    "sentiment": "neutral",
+    "cross_platform_overlap": 0.25,
+    "enable_crossplat": true,
+    "enable_discourse": false,
+    "enable_brand_memory": false,
+    "enable_kol_ilp": true,
+    "enable_search_elasticity": true
+  }'
+```
+
+<Tip>
+The response can be large. Pipe to `jq .kpis` or `jq .schema_outputs.verdict` to inspect specific fields during development.
+</Tip>
+
+## Using the frontend UI
+
+Open `http://localhost:8090` after starting both the backend and the static frontend server. The three-panel UI lets you fill in creative text, adjust budget and platform sliders, select KOLs, and click **Predict** without writing any API calls. The result appears across nine tabs covering KPIs, agent reactions, group chat, diffusion curve, and more.
+
+The UI calls `POST /api/predict` under the hood with `use_llm` toggled by the **AI** switch at the top of the left panel.
+
+## WebSocket streaming
+
+For real-time progress updates during long-running predictions (LLM souls + discourse + group chat can take 2–5 minutes), connect to the WebSocket endpoint before submitting the prediction:
+
+```javascript
+const ws = new WebSocket("ws://localhost:8001/ws/predict");
+
+ws.onmessage = (event) => {
+  const msg = JSON.parse(event.data);
+  // msg.type: "progress" | "result" | "error"
+  // msg.data: partial or final prediction payload
+  console.log(msg);
+};
+
+ws.send(JSON.stringify({
+  creative: { caption: "春日护肤新品...", duration_sec: 30 },
+  total_budget: 100000,
+  platform_alloc: { xhs: 0.6, douyin: 0.4 },
+  use_llm: true,
+  n_souls: 30
+}));
+```
+
+`POST /api/predict` also streams whitespace keepalive bytes every 10 seconds to prevent proxy timeouts during long predictions. Standard `fetch().json()` handles this transparently.
+
+## What the response contains
+
+The response has two top-level sections: direct fields and `schema_outputs`.
+
+### Direct fields
+
+| Field | Type | Description |
+|---|---|---|
+| `kpis` | object | Aggregate campaign KPIs (see below) |
+| `per_platform` | object | KPIs keyed by platform |
+| `soul_quotes` | array | Per-persona reactions from the soul pool |
+| `predicted_sentiment` | object | Sentiment distribution + emergent themes |
+| `lifecycle` | object | 14-day daily diffusion forecast |
+| `macro` | object | Macro-economic and seasonal context applied |
+| `dag` | object | Full 64-node causal graph in adjacency format |
+| `extras` | object | Outputs from enabled feature modules |
+
+### KPI fields
+
+```json
+{
+  "impressions": 847230.0,
+  "clicks": 16944.0,
+  "conversions": 1355.0,
+  "cost": 100000.0,
+  "revenue": 406500.0,
+  "ctr": 0.02,
+  "cvr": 0.08,
+  "roi": 3.065
+}
+```
+
+### The 14–19 schemas in `schema_outputs`
+
+<AccordionGroup>
+  <Accordion title="total_kpis and per_platform">
+    Aggregate impressions, clicks, conversions, cost, revenue, CTR, CVR, and ROI across all platforms. `per_platform` breaks these down per platform adapter.
+  </Accordion>
+  <Accordion title="per_kol — KOL-level attribution">
+    Attribution of impressions and conversions to each KOL in the campaign. Includes fan count, niche, and per-KOL ROI contribution.
+  </Accordion>
+  <Accordion title="diffusion_curve — 14-day daily forecast">
+    Day-by-day impression and engagement forecast from the Causal Neural Hawkes Process (parametric Hawkes as baseline). Shows the campaign's organic spread after initial paid seeding.
+  </Accordion>
+  <Accordion title="cate — Conditional Average Treatment Effect">
+    CATE across agent demographics (age, gender, city tier). Shows which sub-populations respond most strongly to the creative and budget combination.
+  </Accordion>
+  <Accordion title="counterfactual — what-if branching">
+    Pre-computed counterfactual showing what KPIs would have been under an alternative creative, budget, or KOL configuration. See the [counterfactuals guide](/guides/counterfactuals) for the full do()-operator API.
+  </Accordion>
+  <Accordion title="soul_feedback — LLM persona reactions">
+    Natural-language reactions from up to 10 soul personas. Each entry includes `will_click`, `reason`, `comment`, `feel`, and `purchase_intent_7d`. `source` is `"llm"` or `"template"` depending on mode.
+  </Accordion>
+  <Accordion title="group_chat — simulated group conversation">
+    Multi-turn simulated conversation dynamics modeled after Sunstein (2017) group polarization. Shows how opinion shifts through the agent network after the creative is introduced.
+  </Accordion>
+  <Accordion title="discourse — second-wave mediator">
+    LLM comment debate output, modeled as a structural causal mediator (SCM L6→L7 edge). The `second_wave_click_delta` feeds back into CTR and CVR on the aggregate KPIs.
+  </Accordion>
+  <Accordion title="final_report — executive summary">
+    LLM-generated (or template-generated in mock mode) narrative summary of the prediction, structured as a strategy case with scenario description, KPI highlights, and recommendations.
+  </Accordion>
+  <Accordion title="verdict — greenlight / optimize / kill">
+    Top-line campaign recommendation. See the section below.
+  </Accordion>
+  <Accordion title="kol_optimizer — optimal KOL mix">
+    Integer-linear program result giving the optimal KOL combination given the objective (ROI maximization by default). Enabled by `enable_kol_ilp: true`.
+  </Accordion>
+  <Accordion title="kol_content_match — creative × KOL compatibility">
+    Cosine similarity scores between the creative embedding and each candidate KOL's interest vector. Higher scores indicate stronger content alignment.
+  </Accordion>
+  <Accordion title="tag_lift — tag/targeting incremental lift">
+    Incremental performance attributable to tag and targeting choices. Enabled by `enable_search_elasticity: true`.
+  </Accordion>
+  <Accordion title="mediator_impact — path analysis">
+    Shows the magnitude of the SCM L6→L7 feedback: how much discourse and group_chat consensus shifted the final CTR and CVR multipliers.
+  </Accordion>
+  <Accordion title="brand_memory — longitudinal brand lift">
+    90-day (configurable) brand preference tracking across the agent population. Shows cumulative brand equity after repeated exposures. Enabled by `enable_brand_memory: true`.
+  </Accordion>
+  <Accordion title="audit_trace — explainability">
+    Which agents fired, which causal paths were taken, and which weight values produced the final KPIs. Enables full end-to-end audit of any prediction.
+  </Accordion>
+  <Accordion title="benchmark — OrancBench comparison">
+    Performance of the prediction against the OrancBench reference set. Useful for comparing results across model configurations.
+  </Accordion>
+</AccordionGroup>
+
+## Interpreting the verdict field
+
+The `verdict` field is the top-line campaign recommendation generated by the causal engine:
+
+| Value | Meaning |
+|---|---|
+| `greenlight` | Predicted ROI exceeds threshold; proceed with the campaign as configured |
+| `optimize` | ROI is viable but KOL mix, budget split, or creative needs adjustment — check `kol_optimizer` and `kol_content_match` |
+| `kill` | Predicted ROI is negative or below minimum threshold; do not proceed |
+
+## Interpreting P35/P50/P65 confidence bands
+
+Where the world model returns quantile predictions (impressions, clicks, conversions, ROI), the three quantile levels represent:
+
+- **P35** — pessimistic scenario (35th percentile): 65% of simulated outcomes are above this value
+- **P50** — median estimate: the central prediction
+- **P65** — optimistic scenario (65th percentile): 35% of simulated outcomes are above this value
+
+The bands are deliberately narrow (P35/P65 rather than P10/P90) to reflect the precision achievable from the LightGBM quantile baseline on the demo corpus. Enterprise Edition calibrates these bands against real campaign actuals.
+
+<Note>
+A pre-launch prediction is considered validated when the actual KPI falls within the P35/P65 band. The OranAI enterprise pilot targets ≥ 80% containment across test campaigns.
+</Note>

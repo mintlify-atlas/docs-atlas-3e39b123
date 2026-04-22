@@ -1,0 +1,353 @@
+---
+title: "Soul feedback, group chat, and discourse schemas"
+description: "soul_feedback returns per-persona LLM reactions. group_chat models opinion polarization. discourse estimates second-wave mediator impact on funnel metrics."
+---
+
+Four schemas cover the social simulation layer: `soul_feedback`, `group_chat`, `discourse`, and the derivative `mediator_impact`. They model qualitative human reactions to a creative and feed a `second_wave_impact` value back into the causal graph as a mediator node, modulating how second-wave viewers respond.
+
+## `soul_feedback` schema
+
+Soul agents are LLM-backed virtual personas drawn from the agent population. Each persona has a demographic profile, interest vector, and Big Five personality traits. When the simulation runs, each soul evaluates the creative and returns a structured reaction.
+
+### Two modes
+
+**Template mode** (`use_llm=false`, the default) — click decision is a Bernoulli draw against the statistical `click_prob` from `StatisticalAgents`, with a +40% boost when the persona's interests include the KOL's niche. The persona then picks template `reason`, `comment`, and `feel` values consistent with the decision. Zero LLM cost; deterministic given seed.
+
+**LLM-decider mode** (`use_llm=true`) — a real LLM receives the full persona card (age, city, occupation, interests, archetypes, psychological facets, prior brand attitude) plus the creative caption, KOL context, platform, and visual/music style. The LLM returns a structured JSON and its `will_click` field is the agent's actual decision — not overridden by the statistical prior. Responses are tagged `source: "llm"`.
+
+<Note>
+The number of souls sampled is controlled by `n_souls` in the request (default 50, max 1000, further capped by the actual `SOUL_POOL_N` at runtime). For strict numerical reproducibility in CATE or ROI comparisons, use template mode or set `LLM_TEMPERATURE=0`.
+</Note>
+
+### Schema fields
+
+`soul_feedback` is an array of persona reaction objects. Each object has the following fields:
+
+<ResponseField name="persona_id" type="integer" required>
+  Population index of this agent in the IPF-calibrated virtual consumer population.
+</ResponseField>
+
+<ResponseField name="persona_oneliner" type="string" required>
+  One-line demographic summary of the persona, formatted as `"{age}岁{gender}·{city}·{occupation}·月入分位{income_tier}/10"`. Example: `"28岁女·成都·白领·月入分位6/10"`.
+</ResponseField>
+
+<ResponseField name="persona_card" type="string" required>
+  Full persona card including interests, archetype label, content preferences (anchors), content aversions (anti-anchors), and psychological facets derived from the Big Five vector.
+</ResponseField>
+
+<ResponseField name="will_click" type="boolean" required>
+  Whether this agent decided to click the creative. In template mode, this is a Bernoulli draw. In LLM-decider mode, this is the LLM's explicit decision.
+</ResponseField>
+
+<ResponseField name="reason" type="string" required>
+  The primary reason for the click or skip decision. In template mode, drawn from positive or negative reason pools. In LLM mode, generated in the persona's voice.
+</ResponseField>
+
+<ResponseField name="comment" type="string">
+  A simulated comment the persona would leave on the post. Empty string if the persona would not comment (more common for non-clickers). In template mode, drawn from platform-style comment pools.
+</ResponseField>
+
+<ResponseField name="feel" type="string" required>
+  Emotional response. In template mode: `"好奇"`, `"心动"`, or `"购买冲动"` for clickers; `"无感"` or `"厌恶"` for non-clickers. In LLM mode: generated in Chinese natural language.
+</ResponseField>
+
+<ResponseField name="purchase_intent_7d" type="float" required>
+  Predicted 7-day purchase intent, in `[0.0, 1.0]`. In template mode: computed as `min(0.95, 0.3 + click_prob + noise)` for clickers and `max(0.02, 0.15 - (1 - click_prob))` for non-clickers.
+</ResponseField>
+
+<ResponseField name="source" type="string" required>
+  How this response was generated. One of `"mock"` (template mode), `"llm"` (LLM-decider mode), or `"mock-fallback"` (LLM was called but failed; fell back to template).
+</ResponseField>
+
+### Example
+
+```json
+{
+  "soul_feedback": [
+    {
+      "persona_id": 4821,
+      "persona_oneliner": "28岁女·成都·白领·月入分位6/10",
+      "persona_card": "28岁女·成都·白领·月入分位6/10\n兴趣：美妆, 穿搭, 咖啡, 旅行, 美食\n原型画像：Z 世代美妆早鸟\n常看内容：美妆 / 穿搭 / 咖啡\n不爱看：数码 / 理财 / 汽车\n性格：喜欢尝新，外向爱分享",
+      "will_click": true,
+      "reason": "达人之前买过 她推的不踩雷",
+      "comment": "求链接姐妹",
+      "feel": "心动",
+      "purchase_intent_7d": 0.74,
+      "source": "mock"
+    },
+    {
+      "persona_id": 7103,
+      "persona_oneliner": "42岁男·北京·中产·月入分位7/10",
+      "persona_card": "42岁男·北京·中产·月入分位7/10\n兴趣：数码, 理财, 读书, 汽车, 家居\n原型画像：理性科技中产\n常看内容：数码 / 理财 / 汽车\n不爱看：美妆 / 穿搭 / 宠物\n性格：佛系",
+      "will_click": false,
+      "reason": "看封面就像硬广 跳过",
+      "comment": "",
+      "feel": "无感",
+      "purchase_intent_7d": 0.05,
+      "source": "mock"
+    }
+  ]
+}
+```
+
+## `group_chat` schema
+
+The `group_chat` schema simulates a multi-turn conversation between soul agents, modeled on Sunstein's 2017 research on group polarization and Asch's 1956 conformity experiments. Enabled via `enable_groupchat=true`.
+
+Unlike the parallel `discourse` module (which generates independent comments), group chat is sequential: agents read each other's messages and shift their positions based on social influence. The final group sentiment feeds back into the causal graph as a `second_wave_impact` mediator node.
+
+<Info>
+Group chat is a Pearl-level 3 intervention: you can use `do(consensus=0.5)` in the sandbox to ask "what if this group had reached a positive consensus?" and observe the counterfactual ROI change.
+</Info>
+
+### Schema fields
+
+<ResponseField name="n_agents" type="integer" required>
+  Number of agents who participated in the chat. Set by `groupchat_n_agents` in the request (default 12, max 50).
+</ResponseField>
+
+<ResponseField name="n_rounds" type="integer" required>
+  Number of conversation rounds. Set by `groupchat_n_rounds` in the request (default 4, max 20).
+</ResponseField>
+
+<ResponseField name="messages" type="array" required>
+  Full conversation transcript. Each message object has:
+
+  <Expandable title="message fields">
+    <ResponseField name="turn" type="integer">Message index in the full transcript (0-based).</ResponseField>
+    <ResponseField name="sender_id" type="integer">Population index of the sending agent.</ResponseField>
+    <ResponseField name="sender" type="string">One-liner persona summary of the sender.</ResponseField>
+    <ResponseField name="text" type="string">Message text. In mock mode, drawn from short Chinese template phrases. In LLM mode, generated by the LLM in natural oral Chinese (10–25 characters).</ResponseField>
+    <ResponseField name="sentiment" type="float">Agent's stance after speaking, in `[-1.0, +1.0]`. -1 is maximally negative; +1 is maximally positive.</ResponseField>
+    <ResponseField name="replies_to" type="integer">Turn index of the message this agent is responding to, if any. Null for openers.</ResponseField>
+    <ResponseField name="silent" type="boolean">Whether this agent chose not to speak in this round (LLM mode only). Silent agents still update their internal stance.</ResponseField>
+  </Expandable>
+</ResponseField>
+
+<ResponseField name="initial_stances" type="object" required>
+  Map from agent ID (string) to initial sentiment before any conversation. Values are in `[-1.0, +1.0]`, initialized by a noisy prior based on persona-creative interest match.
+</ResponseField>
+
+<ResponseField name="final_stances" type="object" required>
+  Map from agent ID (string) to final sentiment after all rounds. Compared to `initial_stances` to measure opinion drift.
+</ResponseField>
+
+<ResponseField name="consensus" type="float" required>
+  Mean of all agents' final stances. Positive means the group leaned favorable; negative means unfavorable.
+</ResponseField>
+
+<ResponseField name="polarization" type="float" required>
+  Standard deviation of all agents' final stances. High polarization (>0.5) means the group is split; low polarization means convergence.
+</ResponseField>
+
+<ResponseField name="converged" type="boolean" required>
+  Whether polarization (std) decreased from round 1 to the final round.
+</ResponseField>
+
+<ResponseField name="dominant_frame" type="string" required>
+  The most frequently discussed argument or topic in the chat, extracted by a summarization LLM call or mock heuristic.
+</ResponseField>
+
+<ResponseField name="second_wave_impact" type="float" required>
+  The SCM mediator value, in `[-0.3, +0.3]`. This is added to the click logit of second-wave viewers who encounter the ad after seeing this group's conversation. Calibrated using the formula:
+
+  ```
+  coupling = consensus × 0.20 × (1 - min(polarization, 0.5))
+  ```
+
+  Where 0.20 is the MAX_INFLUENCE constant derived from the Sunstein 2017 + Asch 1956 + Cialdini 2001 literature. If the LLM-reported `second_wave_impact` and the formula-derived value agree in sign, their average is used.
+</ResponseField>
+
+<ResponseField name="rounds_summary" type="array" required>
+  Per-round aggregate statistics. Each object has `round` (integer), `mean_stance` (float), `std_stance` (float), and `n_speakers_total` (integer — cumulative count of non-silent messages up to this round).
+</ResponseField>
+
+<ResponseField name="cost_cny" type="float" required>
+  Estimated LLM API cost in CNY for this group chat simulation. 0.0 in mock mode.
+</ResponseField>
+
+<ResponseField name="tokens" type="object" required>
+  `{"in": integer, "out": integer}` — total prompt and completion tokens consumed.
+</ResponseField>
+
+### Example
+
+```json
+{
+  "group_chat": {
+    "n_agents": 8,
+    "n_rounds": 4,
+    "consensus": 0.24,
+    "polarization": 0.31,
+    "converged": true,
+    "dominant_frame": "价格稍高但质量值得",
+    "second_wave_impact": 0.038,
+    "initial_stances": { "4821": 0.3, "7103": -0.1, "2204": 0.1 },
+    "final_stances": { "4821": 0.52, "7103": 0.08, "2204": 0.27 },
+    "rounds_summary": [
+      { "round": 0, "mean_stance": 0.09, "std_stance": 0.42, "n_speakers_total": 6 },
+      { "round": 1, "mean_stance": 0.15, "std_stance": 0.38, "n_speakers_total": 13 },
+      { "round": 2, "mean_stance": 0.20, "std_stance": 0.34, "n_speakers_total": 19 },
+      { "round": 3, "mean_stance": 0.24, "std_stance": 0.31, "n_speakers_total": 25 }
+    ],
+    "cost_cny": 0.0182,
+    "tokens": { "in": 4820, "out": 610 },
+    "messages": [
+      {
+        "turn": 0,
+        "sender_id": 4821,
+        "sender": "28岁女·成都·白领·月入分位6/10",
+        "text": "这达人挺真诚",
+        "sentiment": 0.42,
+        "replies_to": null,
+        "silent": false
+      }
+    ]
+  }
+}
+```
+
+## `discourse` schema
+
+The `discourse` schema simulates a comment section: a set of soul agents write independent comments in parallel, then a summarization pass extracts the dominant sentiment and key signals. Enabled via `enable_discourse=true`.
+
+Unlike group chat, discourse agents do not read each other. This models the first wave of organic comments posted immediately after a video goes live, before social influence dynamics take hold.
+
+<ResponseField name="source" type="string" required>
+  How the discourse was generated. One of `"llm"`, `"mock"`, or `"llm+mock_summary"` (LLM comments but template summary).
+</ResponseField>
+
+<ResponseField name="n_comments" type="integer" required>
+  Number of comments simulated. Set by `discourse_n_comments` in the request (default 15, max 200).
+</ResponseField>
+
+<ResponseField name="dominant_sentiment" type="float" required>
+  Mean sentiment across all simulated comments, in `[-1.0, +1.0]`.
+</ResponseField>
+
+<ResponseField name="sentiment_variance" type="float" required>
+  Standard deviation of comment sentiments. High variance (>0.5) indicates a polarized comment section.
+</ResponseField>
+
+<ResponseField name="top_objections" type="string[]" required>
+  Up to three most negative comment excerpts or themes (from the LLM summary or negative comments by sentiment).
+</ResponseField>
+
+<ResponseField name="top_praises" type="string[]" required>
+  Up to three most positive comment excerpts or themes.
+</ResponseField>
+
+<ResponseField name="viral_tone" type="string" required>
+  A short characterization of whether and how this comment section might go viral. Example values: `"大家都在求链接"`, `"评论区吐槽为主"`, `"路人划过 没啥情绪"`, `"low"`, `"medium"`, `"high"`.
+</ResponseField>
+
+<ResponseField name="second_wave_click_delta" type="float" required>
+  The SCM mediator value derived from discourse sentiment, in `[-0.3, +0.3]`. Added to the click logit of second-wave viewers via `click_logit += second_wave_click_delta * second_wave_fraction`, where `second_wave_fraction` defaults to 0.5.
+</ResponseField>
+
+<ResponseField name="cost_cny" type="float" required>
+  Estimated LLM cost in CNY. 0.0 in mock mode.
+</ResponseField>
+
+<ResponseField name="tokens" type="object" required>
+  `{"in": integer, "out": integer}`.
+</ResponseField>
+
+<ResponseField name="comments" type="array" required>
+  Individual comment objects.
+
+  <Expandable title="comment fields">
+    <ResponseField name="persona" type="string">One-liner persona summary of the commenter.</ResponseField>
+    <ResponseField name="text" type="string">The simulated comment text.</ResponseField>
+    <ResponseField name="sentiment" type="float">Sentiment of this comment, in `[-1.0, +1.0]`.</ResponseField>
+    <ResponseField name="tone" type="string">Comment tone category. One of: `"种草"`, `"劝退"`, `"吐槽"`, `"求链接"`, `"求助"`, `"抬杠"`, `"酸"`, `"阴阳"`, `"真诚推荐"`.</ResponseField>
+    <ResponseField name="signal" type="string">The single most important signal word or phrase in this comment, e.g. `"太贵"`, `"真的好用"`, `"翻车"`, `"广子"`.</ResponseField>
+    <ResponseField name="source" type="string">Whether this individual comment was `"llm"` or `"mock"` generated.</ResponseField>
+  </Expandable>
+</ResponseField>
+
+## `final_report` schema
+
+The `final_report` schema contains a full Markdown report synthesizing all schema outputs into a CMO-facing narrative. In LLM mode, this is written by the configured LLM at ~700–1000 words. In template mode, it is assembled deterministically from the numeric outputs.
+
+<ResponseField name="report_id" type="string" required>
+  Unique identifier for this report, prefixed `rpt_strategy_`.
+</ResponseField>
+
+<ResponseField name="report_type" type="string" required>
+  Always `"STRATEGY_CASE"` for the final report.
+</ResponseField>
+
+<ResponseField name="report_content" type="string" required>
+  The full Markdown report body. Sections include: TL;DR, campaign plan, core KPI predictions, funnel forecast (A1–A5), audience and sentiment analysis, KOL strategy, diffusion forecast, risk parameters, and action recommendations.
+</ResponseField>
+
+<ResponseField name="output_formats" type="string[]" required>
+  Always `["MD"]` in the current version.
+</ResponseField>
+
+<ResponseField name="source" type="string" required>
+  `"gpt-5.4"` if written by the LLM; `"template"` if assembled from templates.
+</ResponseField>
+
+<ResponseField name="generation_ms" type="integer" required>
+  Wall-clock time to generate the report in milliseconds.
+</ResponseField>
+
+<ResponseField name="tokens_in" type="integer" required>
+  Prompt tokens consumed. 0 for template mode.
+</ResponseField>
+
+<ResponseField name="tokens_out" type="integer" required>
+  Completion tokens produced. 0 for template mode.
+</ResponseField>
+
+<ResponseField name="cost_cny" type="float" required>
+  Estimated LLM cost for generating this report. 0.0 for template mode.
+</ResponseField>
+
+<ResponseField name="generated_at" type="string" required>
+  ISO 8601 timestamp.
+</ResponseField>
+
+## `verdict` schema
+
+The `verdict` schema returns a short top-line recommendation in natural language Chinese, aimed at the end client rather than a technical audience.
+
+<ResponseField name="verdict" type="string" required>
+  Two-to-four sentence conclusion covering: (1) expected performance with a core number, (2) confidence interval interpretation (best case / worst case), (3) recommended action.
+
+  Template fallback logic: ROI &gt; 3% like rate → "建议加大预算"; 1–3% → "按计划投放"; 0.3–1% → "建议优化素材后再投"; &lt;0.3% → "建议重新制作素材".
+</ResponseField>
+
+<ResponseField name="source" type="string" required>
+  `"llm"` or `"mock"`.
+</ResponseField>
+
+<ResponseField name="cost_cny" type="float" required>
+  Estimated LLM cost. 0.0 for mock.
+</ResponseField>
+
+<ResponseField name="latency_ms" type="integer">
+  Time to generate the verdict in milliseconds. Only present when `source="llm"`.
+</ResponseField>
+
+<ResponseField name="tokens_in" type="integer">
+  Prompt tokens consumed. Only present when `source="llm"`.
+</ResponseField>
+
+<ResponseField name="tokens_out" type="integer">
+  Completion tokens produced. Only present when `source="llm"`.
+</ResponseField>
+
+### Example
+
+```json
+{
+  "verdict": {
+    "verdict": "预期曝光 41.2 万次，Like 率 2.1%，达到小红书平均水平以上。80% 概率区间在 1.7%–2.5%，风险可控。建议按计划投放，14 天内二次触达高购意人群。",
+    "source": "mock",
+    "cost_cny": 0
+  }
+}
+```

@@ -1,0 +1,363 @@
+---
+title: "V2 API — swap world model and diffusion backends"
+description: "The v2 API routes through named model registries, letting you swap LightGBM for Causal Transformer and parametric Hawkes for Neural Hawkes via query param."
+---
+
+The V2 API routes prediction and diffusion forecasting through a model registry instead of hardcoding the legacy `PlatformWorldModel` + `HawkesSimulator` pair. Any caller can pick a named backend via a `?model=` query parameter. Both the world model and diffusion registry variants share the same SCM, agent layer, and Hawkes plumbing as `/api/predict` — the only thing that changes is which model processes the features and generates the output.
+
+This is the extension point for researchers who want to evaluate the Causal Transformer or Causal Neural Hawkes against the LightGBM baseline, or for teams integrating custom world-model checkpoints.
+
+<Note>
+  The LightGBM quantile baseline (`lightgbm_quantile`) ships with pretrained weights in `data/models/world_model_demo.pkl`. The Causal Transformer and Causal Neural Hawkes architectures, training loops, and inference code are all shipped today, but **pretrained weights are pending OrancBench v0.5**. Calling these models without trained weights returns HTTP 501.
+</Note>
+
+## Endpoints at a glance
+
+| Method | Path | Description |
+|--------|------|-------------|
+| `POST` | `/api/v2/world_model/predict` | KPI prediction via the registered world model |
+| `POST` | `/api/v2/diffusion/forecast` | 14-day cascade forecast via the registered diffusion model |
+| `POST` | `/api/v2/synthesizer/generate` | Virtual consumer population generation via the registered synthesizer |
+| `GET` | `/api/v2/registry` | List all registered model and synthesizer variants |
+| `GET` | `/api/graph/inspect` | Inspect the full causal graph in JSON |
+
+---
+
+## POST /api/v2/world_model/predict
+
+Predicts KPIs for a given set of campaign features using the specified world model backend.
+
+<ParamField query="model" type="string" default="lightgbm_quantile">
+  World model backend to use. Options:
+
+  - `lightgbm_quantile` — LightGBM quantile regression baseline. Sub-millisecond inference, no GPU required. Ships with pretrained weights in `data/models/world_model_demo.pkl`.
+  - `causal_transformer` — 6-layer × 256-dim causal Transformer with TARNet per-arm counterfactual heads, DAG-aware attention, and HSIC representation balancing. Pretrained weights pending OrancBench v0.5.
+</ParamField>
+
+### Request body
+
+<ParamField body="features" type="object" default="{}">
+  Feature dictionary consumed by the world model. The exact keys depend on the selected backend.
+
+  <Expandable title="LightGBM quantile features">
+    <ParamField body="features.platform_id" type="number">
+      Platform index (numeric). `0` = XHS, `1` = TikTok, etc.
+    </ParamField>
+    <ParamField body="features.niche" type="string">
+      KOL niche string. Accepted values: `beauty`, `food`, `fashion`, `fitness`, `tech`, `mom`, `travel`, `finance`. Mapped to an index against the pkl's niche list.
+    </ParamField>
+    <ParamField body="features.budget" type="number">
+      Campaign budget in CNY.
+    </ParamField>
+    <ParamField body="features.budget_bucket" type="number">
+      Discretised budget bucket index (0 = low, 1 = mid, 2 = high).
+    </ParamField>
+    <ParamField body="features.kol_tier" type="string">
+      KOL tier string. Accepted values: `micro`, `mid`, `macro`, `mega`. Mapped against the pkl's tier list.
+    </ParamField>
+    <ParamField body="features.kol_fan_count" type="number">
+      KOL follower count.
+    </ParamField>
+    <ParamField body="features.kol_engagement_rate" type="number">
+      KOL engagement rate (likes + comments / fans), as a decimal (e.g. `0.03` for 3%).
+    </ParamField>
+  </Expandable>
+
+  <Expandable title="Causal Transformer features">
+    The Causal Transformer ingests the full-dimension creative text embedding natively (without PCA), plus the same tabular features as the LightGBM baseline. Pass `caption` or pre-computed embedding vectors alongside the tabular fields. Refer to `CausalTransformerWorldModel.predict()` for the full feature contract.
+  </Expandable>
+</ParamField>
+
+<ParamField body="n_samples" type="integer" default="1">
+  Number of Monte Carlo samples. Ignored for LightGBM; reserved for future MC variants of the Causal Transformer.
+</ParamField>
+
+### Response
+
+<ResponseField name="model" type="string">
+  Echo of the model name used.
+</ResponseField>
+
+<ResponseField name="kpi_quantiles" type="object">
+  Per-KPI quantile predictions. Keys are KPI names (`impressions`, `clicks`, `conversions`, `revenue`); values are objects with quantile keys.
+
+  <Expandable title="kpi_quantiles structure (LightGBM)">
+    <ResponseField name="kpi_quantiles.{kpi}.q35" type="number">P35 quantile estimate (pessimistic).</ResponseField>
+    <ResponseField name="kpi_quantiles.{kpi}.q50" type="number">P50 quantile estimate (median).</ResponseField>
+    <ResponseField name="kpi_quantiles.{kpi}.q65" type="number">P65 quantile estimate (optimistic).</ResponseField>
+  </Expandable>
+</ResponseField>
+
+<ResponseField name="model_version" type="string">
+  Training version from the pkl config (e.g. `"demo"`).
+</ResponseField>
+
+<ResponseField name="latent" type="object">
+  Latent representation output from the Causal Transformer forward pass. `null` for LightGBM.
+</ResponseField>
+
+**Example response (lightgbm_quantile):**
+
+```json
+{
+  "model": "lightgbm_quantile",
+  "model_version": "demo",
+  "kpi_quantiles": {
+    "impressions": { "q35": 410000, "q50": 520000, "q65": 650000 },
+    "clicks":      { "q35": 7200,   "q50": 9100,   "q65": 11400 },
+    "conversions": { "q35": 640,    "q50": 810,    "q65": 1020  },
+    "revenue":     { "q35": 128000, "q50": 162000, "q65": 204000 }
+  }
+}
+```
+
+<Warning>
+  The LightGBM pkl embeds a specific embedding dimensionality (768-dim for the hash fallback, 1536-dim for OpenAI `text-embedding-3-small`). If you have `OPENAI_API_KEY` set but the pkl was trained without it (or vice versa), the endpoint returns HTTP 400 with a `"embedding dim mismatch"` message explaining how to fix it.
+</Warning>
+
+---
+
+## POST /api/v2/diffusion/forecast
+
+Forecasts the 14-day engagement cascade for a set of seed events using the specified diffusion model backend. Optionally applies a `do()`-intervention on the event stream for counterfactual cascade analysis.
+
+<ParamField query="model" type="string" default="parametric_hawkes">
+  Diffusion model backend to use. Options:
+
+  - `parametric_hawkes` — Exponential-kernel multivariate Hawkes process (Hawkes 1971). Closed-form intensity, Ogata thinning sampler. Zero-dependency, CPU-only baseline.
+  - `causal_neural_hawkes` — Transformer-parameterized neural temporal point process (Mei & Eisner NeurIPS 2017 + Zuo ICML 2020 + Geng NeurIPS 2022). Supports counterfactual rollout under explicit interventions. Requires `pip install 'oransim[ml]'`. Pretrained weights pending OrancBench v0.5.
+</ParamField>
+
+### Request body
+
+<ParamField body="seed_events" type="array[]" default="[]">
+  List of seed events to condition the forecast on. Each entry is a two-element list `[t_minutes, event_name]`. For example, `[[0, "impression"], [12, "like"], [45, "share"]]`. The forecast extends from the last seed event.
+</ParamField>
+
+<ParamField body="intervention" type="object">
+  Optional `do()`-intervention for counterfactual cascade analysis. Passed directly to `diff.counterfactual_forecast()`. Example: `{"mute_at_min": 4320}` stops boosting after 3 days (4320 minutes). The Causal Neural Hawkes Process uses Geng et al. 2022 semantics for intervention-aware intensity decoding.
+</ParamField>
+
+### Response
+
+<ResponseField name="model" type="string">
+  Echo of the model name used.
+</ResponseField>
+
+<ResponseField name="per_type_totals" type="object">
+  Total event counts by event type across the forecast horizon (e.g. `{"impression": 480000, "like": 32000, "comment": 4100, "share": 8800}`).
+</ResponseField>
+
+<ResponseField name="daily_buckets" type="object[]">
+  Per-day event counts. Each entry has a `day` index and counts per event type. Length equals the simulated horizon in days.
+</ResponseField>
+
+<ResponseField name="n_events_simulated" type="integer">
+  Total number of events generated by the thinning sampler.
+</ResponseField>
+
+<ResponseField name="latent" type="object">
+  Latent state from the neural model's encoder. `null` for the parametric Hawkes baseline.
+</ResponseField>
+
+---
+
+## POST /api/v2/synthesizer/generate
+
+Generates a virtual consumer population using the specified synthesizer backend.
+
+<ParamField query="model" type="string" default="ipf">
+  Synthesizer backend. Options:
+
+  - `ipf` — Iterative Proportional Fitting (Deming-Stephan 1940). Matches 1-way marginals from real Chinese demographic distributions (age × gender × region × income × platform). CPU-only, no additional deps.
+  - `bayes_net` — Bayesian network synthesizer that preserves pairwise and higher-order demographic structure. Returns HTTP 501 in the OSS release (Enterprise Edition feature).
+</ParamField>
+
+### Request body
+
+<ParamField body="N" type="integer" default="500">
+  Number of virtual consumers to generate.
+</ParamField>
+
+<ParamField body="seed" type="integer">
+  Random seed for reproducibility. `null` for a random seed.
+</ParamField>
+
+### Response
+
+<ResponseField name="model" type="string">Echo of the synthesizer model name.</ResponseField>
+<ResponseField name="N" type="integer">Number of agents generated.</ResponseField>
+<ResponseField name="attribute_summary" type="object">Per-attribute descriptive statistics (`mean`, `min`, `max`) for numerical attributes in the generated population.</ResponseField>
+<ResponseField name="latent" type="object">Optional latent metadata from the synthesizer.</ResponseField>
+
+---
+
+## GET /api/v2/registry
+
+Lists all registered model and synthesizer variants across world model, diffusion, and synthesizer registries.
+
+```bash
+curl http://localhost:8001/api/v2/registry
+```
+
+**Example response:**
+
+```json
+{
+  "world_model": ["lightgbm_quantile", "causal_transformer"],
+  "diffusion": ["parametric_hawkes", "causal_neural_hawkes"],
+  "synthesizer": ["ipf", "bayes_net"],
+  "api_version": "v2"
+}
+```
+
+---
+
+## GET /api/graph/inspect
+
+Returns the full 64-node, 117-edge causal graph in JSON format. Use this to audit the SCM structure, enumerate intervenable nodes, and understand the topological order used by the prediction pipeline.
+
+```bash
+curl http://localhost:8001/api/graph/inspect
+```
+
+This is the same graph available via `GET /api/dag` on the predict router, exposed here as a convenience alias.
+
+---
+
+## The registry pattern
+
+Both the world model and diffusion registries follow the same extension pattern:
+
+```python
+from oransim.world_model import get_world_model, list_world_models
+from oransim.diffusion import get_diffusion_model, list_diffusion_models
+
+# List available backends
+print(list_world_models())    # ['lightgbm_quantile', 'causal_transformer']
+print(list_diffusion_models()) # ['parametric_hawkes', 'causal_neural_hawkes']
+
+# Instantiate by name
+wm = get_world_model("causal_transformer")
+diff = get_diffusion_model("causal_neural_hawkes")
+```
+
+Registering a new backend is a two-step process: implement the abstract interface (`WorldModel` or `DiffusionModel`) and add an entry to the registry `__init__`. All registered models are immediately reachable through the V2 endpoints without modifying any router code.
+
+---
+
+## When to use V2
+
+Use `/api/v2/*` when:
+
+- You are **evaluating or benchmarking** a research model against the LightGBM baseline and want to call them through the same HTTP interface.
+- You want to **A/B test** the Causal Neural Hawkes cascade against the parametric Hawkes on a specific seed-event set.
+- You are **training a custom world model** and want to validate inference end-to-end before integrating it into the full prediction pipeline.
+
+For production campaign predictions, use `/api/predict`. It runs the same SCM and agent plumbing with the baseline stack (LightGBM + parametric Hawkes) which ships with validated pretrained weights today.
+
+---
+
+## Code examples
+
+<CodeGroup>
+
+```bash cURL
+# LightGBM quantile prediction
+curl -s -X POST "http://localhost:8001/api/v2/world_model/predict?model=lightgbm_quantile" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "features": {
+      "niche": "beauty",
+      "budget": 80000,
+      "budget_bucket": 1,
+      "kol_tier": "micro",
+      "kol_fan_count": 120000,
+      "kol_engagement_rate": 0.04
+    }
+  }'
+
+# Parametric Hawkes forecast with seed events
+curl -s -X POST "http://localhost:8001/api/v2/diffusion/forecast?model=parametric_hawkes" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "seed_events": [[0, "impression"], [12, "like"], [45, "share"]],
+    "intervention": null
+  }'
+
+# Causal Neural Hawkes with a do()-intervention (stop boosting at day 3)
+curl -s -X POST "http://localhost:8001/api/v2/diffusion/forecast?model=causal_neural_hawkes" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "seed_events": [[0, "impression"], [120, "like"]],
+    "intervention": { "mute_at_min": 4320 }
+  }'
+
+# List all registered backends
+curl http://localhost:8001/api/v2/registry
+
+# Inspect the causal graph
+curl http://localhost:8001/api/graph/inspect
+```
+
+```python Python
+import httpx
+
+BASE = "http://localhost:8001"
+
+# --- World model: LightGBM baseline ---
+resp = httpx.post(
+    f"{BASE}/api/v2/world_model/predict",
+    params={"model": "lightgbm_quantile"},
+    json={
+        "features": {
+            "niche": "beauty",
+            "budget": 80_000,
+            "budget_bucket": 1,
+            "kol_tier": "micro",
+            "kol_fan_count": 120_000,
+            "kol_engagement_rate": 0.04,
+        }
+    },
+)
+resp.raise_for_status()
+lgbm = resp.json()
+print(f"P50 impressions: {lgbm['kpi_quantiles']['impressions']['q50']:,.0f}")
+print(f"P50 revenue:     {lgbm['kpi_quantiles']['revenue']['q50']:,.0f}")
+
+# --- Diffusion: parametric Hawkes ---
+seed_events = [[0, "impression"], [12, "like"], [45, "share"], [180, "comment"]]
+resp = httpx.post(
+    f"{BASE}/api/v2/diffusion/forecast",
+    params={"model": "parametric_hawkes"},
+    json={"seed_events": seed_events},
+)
+resp.raise_for_status()
+hawkes = resp.json()
+print(f"14-day total impressions: {hawkes['per_type_totals'].get('impression', 0):,.0f}")
+print(f"Events simulated: {hawkes['n_events_simulated']}")
+
+# --- Counterfactual: what if we stopped boosting on day 3? ---
+cf_resp = httpx.post(
+    f"{BASE}/api/v2/diffusion/forecast",
+    params={"model": "causal_neural_hawkes"},
+    json={
+        "seed_events": seed_events,
+        "intervention": {"mute_at_min": 4320},  # 3 days × 24h × 60min
+    },
+    timeout=60,
+)
+if cf_resp.status_code == 501:
+    print("Causal Neural Hawkes weights not yet available (pending OrancBench v0.5)")
+else:
+    cf_resp.raise_for_status()
+    cf = cf_resp.json()
+    print(f"Counterfactual impressions: {cf['per_type_totals'].get('impression', 0):,.0f}")
+
+# --- Registry inspection ---
+registry = httpx.get(f"{BASE}/api/v2/registry").json()
+print("World models:", registry["world_model"])
+print("Diffusion:   ", registry["diffusion"])
+```
+
+</CodeGroup>

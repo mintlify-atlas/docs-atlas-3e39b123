@@ -1,0 +1,96 @@
+---
+title: "Oransim: Causal Digital Twin for Marketing at Scale"
+description: "Oransim is an open-source causal simulation engine that predicts campaign ROI and KOL performance using Pearl SCM and counterfactual reasoning."
+---
+
+Oransim is an open-source causal simulation engine built by OranAI Ltd. for enterprise marketing teams. It runs a 64-node structural causal model (SCM) with Pearl's `do()`-operator to answer the three campaign decisions that break traditional tools — pre-launch ROI ranking, mid-campaign intervention planning, and post-mortem counterfactual analysis — all on the same engine. Clone it, audit every prediction end-to-end through the causal graph, then run simulations on your own scenarios in under 60 seconds.
+
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Install Oransim and make your first `POST /api/predict` call in under 60 seconds — no API key required.
+  </Card>
+  <Card title="Key concepts" icon="brain" href="/concepts">
+    Understand the SCM, the `do()`-operator, counterfactual heads, agent population, and Hawkes diffusion.
+  </Card>
+  <Card title="Architecture" icon="diagram-project" href="/architecture/overview">
+    Explore the full request path: world model, agent layer, causal engine, and 14-day diffusion rollout.
+  </Card>
+  <Card title="Enterprise edition" icon="building" href="/enterprise">
+    4.3M+ indexed notes, 2.1M+ creators, pretrained weights, and a Ray-distributed agent runtime.
+  </Card>
+</CardGroup>
+
+## What Oransim solves
+
+Three campaign decisions that break traditional tools all collapse to one Oransim workflow.
+
+### Pre-launch ROI ranking
+
+> *"I have 4 creative videos × 3 KOL shortlists × 2 budget tiers — which combination has the highest ROI?"*
+
+Traditional approach: A/B test for 2 weeks, burn ¥500k to learn. With Oransim: a 60-second simulation ranks all 24 combinations with P35/P65 confidence bands so you can pick the top 3 to actually test — at ¥0.
+
+### Mid-campaign intervention
+
+> *"Day 3 CTR is below target. Can I swap out 2 KOLs and reallocate budget to 3 others — and how much ROI shifts?"*
+
+Traditional approach: the data team rebuilds a dashboard overnight. With Oransim: `do(kol=swap_A_for_B, day=3)` counterfactual rollout in 30 seconds shows the full 14-day path diff with the intervention applied.
+
+### Post-mortem counterfactuals
+
+> *"This campaign underperformed. If we'd spent on 小红书 instead of 抖音, what would we have gotten?"*
+
+Traditional approach: retrospective analysis, ambiguous conclusion. With Oransim: load actuals, apply `do(platform_alloc={xhs: 1.0})`, and get the counterfactual ROI curve over the same agent population — confident attribution of what would have happened.
+
+## Why current tools can't answer these questions
+
+Every marketing intelligence tool answers part of the question. None answer all three campaign decisions above on the same data.
+
+| CMO question | What existing tools do | What's missing |
+|---|---|---|
+| **Pre-launch ROI ranking** for 24 creative × KOL × budget combinations | Classical **Marketing Mix Models** fit the total revenue curve — one number per period | Can't tell you *which combination*: MMM is a total, not a per-arm counterfactual |
+| **Mid-campaign intervention** — what if I swap a KOL on day 3? | **Customer Data Platforms** report what already happened — click funnel, cohort retention | Can't roll forward under a `do()` — CDPs are observational, not causal |
+| **Post-mortem counterfactual** — what if we'd spent on 小红书 instead of 抖音? | **Black-box predictors** (AutoML, LLM "predict ROI") output a number with no derivation | Can't audit the reasoning — SHAP plots are not a causal graph |
+
+Oransim sits in the gap: **per-arm counterfactuals** (pre-launch ranking) · **temporal `do()`-rollout** (mid-campaign swap) · **transparent causal graph** (post-mortem audit).
+
+## Who it's for
+
+**Enterprise CMOs and growth teams** who need to rank campaign combinations before committing budget — particularly on platforms like 小红书 (XHS), TikTok, Douyin, Instagram Reels, and YouTube Shorts.
+
+**Marketing engineers** integrating a causal prediction layer into an existing martech stack. The FastAPI backend exposes `POST /api/predict` returning 14–19 structured schemas; the causal engine, agent layer, and diffusion model are all modular and replaceable.
+
+**Causal ML researchers** who want a real marketing application for structural causal models, counterfactual treatment effect estimation (TARNet / Dragonnet), and causal neural point processes. Every file has inline citations. Every prediction is decomposable.
+
+## OSS vs Enterprise
+
+The open-source repo you're reading is the **full causal engine** — the same logic running inside OranAI's production stack — on a 21k-note demo corpus. Both editions share the same Apache-2.0 code.
+
+| | Oransim OSS | OranAI Enterprise |
+|---|---|---|
+| **Data panel** | 21k demo 小红书 notes + 3k KOLs | **4.3M+ notes · 2.1M+ 达人 · 100k+ consumer panel**, daily refresh |
+| **World model checkpoints** | Falls back to LightGBM baseline | Pretrained CausalTransformer + CausalNeuralHawkes (DAG-attention enabled) |
+| **Agent runtime** | Single-process Python, up to 1k LLM personas | Distributed Ray actor pool, 1M+ agents, 10k+ LLM personas in parallel |
+| **Cyclic SCM equilibrium** | Time-unrolled DAG + linear Banach fixed-point | Non-linear equilibrium solver with contraction guarantees |
+| **Integrations** | — | 巨量引擎 / 磁力引擎 / 千帆 / Salesforce / SAP CDP / Google & Meta Ads |
+
+<Note>
+  The OSS ships a 21k-note reference corpus — enough to validate the mechanism and audit the full engine, not enough to power production campaigns. Enterprise Edition runs on a continuously refreshed licensed panel; explore it live at [datacenter.oran.cn](https://datacenter.oran.cn/) or contact [cto@orannai.com](mailto:cto@orannai.com) for licensed access.
+</Note>
+
+## Where to go next
+
+<CardGroup cols={2}>
+  <Card title="Get started in 60 seconds" icon="terminal" href="/quickstart">
+    Clone, install, start the backend in mock mode, and make your first prediction.
+  </Card>
+  <Card title="Understand the causal engine" icon="sitemap" href="/concepts">
+    SCM, `do()`-operator, counterfactual heads, agent population, Hawkes diffusion.
+  </Card>
+  <Card title="Architecture overview" icon="layer-group" href="/architecture/overview">
+    The full request path from creative input to structured prediction JSON.
+  </Card>
+  <Card title="Contact for Enterprise" icon="envelope" href="mailto:cto@orannai.com">
+    Book the 2-week pilot or request licensed data access.
+  </Card>
+</CardGroup>

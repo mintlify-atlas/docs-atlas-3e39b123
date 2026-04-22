@@ -1,0 +1,401 @@
+---
+title: "Write a custom platform adapter for Oransim"
+description: "Implement the PlatformAdapter interface to add a new social platform to Oransim, from DataProvider wiring to simulate_impression and submission guidelines."
+---
+
+Platform adapters are the extension point for adding new social platforms to Oransim. Each adapter encodes what a post, a conversion, and a KOL look like on one specific platform — independently of where the data comes from. Once you implement the `PlatformAdapter` interface and bind a `DataProvider`, the rest of the stack (world model, causal graph, diffusion, agent layer) treats your platform identically to XHS or TikTok.
+
+## The PlatformAdapter interface
+
+The abstract base class lives in `backend/oransim/platforms/base.py`:
+
+```python
+from abc import ABC, abstractmethod
+from typing import Any
+
+
+class PlatformAdapter(ABC):
+    """Abstract base class for platform-specific adapters.
+
+    Implementations live in `oransim.platforms.<platform>.adapter`.
+
+    The adapter separates platform semantics (what is a post, what is
+    a conversion, what is a KOL) from data provenance (which vendor
+    or data source produced the raw data). Data providers are pluggable
+    via the `data_provider` attribute.
+    """
+
+    platform_id: str
+    data_provider: Any  # oransim.platforms.<p>.providers.base.DataProvider
+
+    @abstractmethod
+    def simulate_impression(self, creative: Any, budget: float, **kwargs: Any) -> Any:
+        """Simulate impression delivery for a creative under a budget."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def simulate_conversion(self, impression: Any, **kwargs: Any) -> Any:
+        """Simulate conversion from an impression batch."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def get_kol(self, kol_id: str) -> Any:
+        """Look up a KOL by ID and return CanonicalKOL."""
+        raise NotImplementedError
+```
+
+### Required attributes
+
+| Attribute | Type | Description |
+|---|---|---|
+| `platform_id` | `str` | Unique platform slug, e.g. `"pinterest"` |
+| `data_provider` | `DataProvider` | Bound provider instance; may be `None` if the adapter only supports synthetic data |
+
+### Required methods
+
+| Method | Returns | Description |
+|---|---|---|
+| `simulate_impression(creative, budget, **kwargs)` | `dict` or `ImpressionResult` | Predict impression delivery for a creative under a budget |
+| `simulate_conversion(impression, **kwargs)` | `dict` | Predict conversions from an impression batch |
+| `get_kol(kol_id)` | `CanonicalKOL` | Look up a KOL by ID; delegates to `data_provider.fetch_kol()` |
+
+## Canonical schema types
+
+Your adapter must consume and produce the canonical Pydantic types from `backend/oransim/data/schema/canonical.py`. These are the shared vocabulary between adapters and providers — changing providers never requires changing the adapter, and vice versa.
+
+```python
+from oransim.data.schema import (
+    CanonicalKOL,
+    CanonicalNote,
+    CanonicalFanProfile,
+    CanonicalNoteMetrics,
+    CanonicalScenario,
+)
+```
+
+See [XHS adapter](/platforms/xhs) for field-by-field documentation of each type.
+
+## Step-by-step: create an adapter
+
+<Steps>
+  <Step title="Create the package structure">
+    Place your implementation under `backend/oransim/platforms/<your_platform>/`:
+
+    ```text
+    backend/oransim/platforms/pinterest/
+    ├── __init__.py
+    ├── adapter.py
+    └── providers/
+        ├── __init__.py
+        └── synthetic.py
+    ```
+  </Step>
+
+  <Step title="Implement the adapter">
+    Implement `PlatformAdapter` in `adapter.py`. Follow the TikTok adapter
+    (`backend/oransim/platforms/tiktok/adapter.py`) for the config-dataclass
+    pattern and budget-curve wiring:
+
+    ```python
+    from __future__ import annotations
+
+    from dataclasses import dataclass, field
+    from typing import Any
+
+    from oransim.data.schema import CanonicalKOL
+    from oransim.world_model.budget import BudgetCurveConfig, apply_budget_curves
+    from oransim.platforms.base import PlatformAdapter
+
+
+    @dataclass
+    class PinterestAdapterConfig:
+        platform_id: str = "pinterest"
+        region: str = "global"
+        cpm_usd: float = 4.2          # Pinterest CPM tends lower than TikTok
+        base_ctr: float = 0.012
+        base_cvr: float = 0.009
+        duration_half_sec: float = 0.0  # static images; no duration signal
+        budget_curve: BudgetCurveConfig = field(default_factory=BudgetCurveConfig)
+
+
+    class PinterestAdapter(PlatformAdapter):
+        platform_id: str = "pinterest"
+
+        def __init__(
+            self,
+            data_provider: Any = None,
+            config: PinterestAdapterConfig | None = None,
+        ):
+            self.config = config or PinterestAdapterConfig()
+            self.data_provider = data_provider
+
+        def simulate_impression(
+            self,
+            creative: Any,
+            budget: float,
+            *,
+            reference_budget: float = 50_000.0,
+            **kwargs: Any,
+        ) -> dict[str, Any]:
+            cfg = self.config
+            ref_impressions = (reference_budget / max(cfg.cpm_usd, 0.01)) * 1000.0
+            curves = apply_budget_curves(
+                baseline_impressions=ref_impressions,
+                baseline_clicks=ref_impressions * cfg.base_ctr,
+                baseline_conversions=ref_impressions * cfg.base_ctr * cfg.base_cvr,
+                budget_ratio=budget / reference_budget,
+                config=cfg.budget_curve,
+            )
+            return {
+                "platform": cfg.platform_id,
+                "impressions": curves["impressions"],
+                "clicks": curves["clicks"],
+                "conversions": curves["conversions"],
+                "factors": {
+                    "cpm_usd": cfg.cpm_usd,
+                    "effective_impr_ratio": curves["effective_impr_ratio"],
+                    "ctr_decay": curves["ctr_decay"],
+                    "cvr_decay": curves["cvr_decay"],
+                },
+            }
+
+        def simulate_conversion(self, impression: Any, **_kwargs: Any) -> dict[str, Any]:
+            imp = impression.get("impressions", 0.0) if isinstance(impression, dict) else 0.0
+            return {"conversions": imp * self.config.base_ctr * self.config.base_cvr}
+
+        def get_kol(self, kol_id: str) -> CanonicalKOL:
+            if self.data_provider is None:
+                raise RuntimeError(
+                    "PinterestAdapter has no data_provider attached. "
+                    "Bind one: adapter.data_provider = PinterestSyntheticProvider()"
+                )
+            return self.data_provider.fetch_kol(kol_id)
+    ```
+  </Step>
+
+  <Step title="Implement a SyntheticProvider">
+    Every adapter needs at least a synthetic provider for testing. Model it on
+    `backend/oransim/platforms/tiktok/providers/synthetic.py`:
+
+    ```python
+    from __future__ import annotations
+
+    import hashlib
+    import random
+    from dataclasses import dataclass
+
+    from oransim.data.schema import (
+        CanonicalFanProfile,
+        CanonicalKOL,
+        CanonicalNote,
+        CanonicalNoteMetrics,
+    )
+
+    NICHES = ["home-decor", "fashion", "food", "beauty", "diy", "travel"]
+    TIERS = ["nano", "micro", "mid", "macro", "mega"]
+    TIER_FAN_MEAN = {
+        "nano": 5_000,
+        "micro": 40_000,
+        "mid": 250_000,
+        "macro": 1_500_000,
+        "mega": 10_000_000,
+    }
+
+
+    def _seed_from(text: str) -> int:
+        return int(hashlib.sha1(text.encode("utf-8")).hexdigest(), 16) % (2**31)
+
+
+    @dataclass
+    class PinterestSyntheticProvider:
+        seed: int = 42
+
+        def fetch_kol(self, kol_id: str) -> CanonicalKOL:
+            rng = random.Random(self.seed ^ _seed_from(kol_id))
+            niche = rng.choice(NICHES)
+            tier = rng.choices(TIERS, weights=[0.45, 0.30, 0.15, 0.08, 0.02])[0]
+            import math
+            fan_count = max(500, int(rng.lognormvariate(math.log(TIER_FAN_MEAN[tier]), 0.4)))
+            er = min(0.12, max(0.005, rng.betavariate(2.0, 60.0)))
+            return CanonicalKOL(
+                kol_id=kol_id,
+                nickname=f"PinterestKOL_{kol_id[:8]}",
+                platform="pinterest",
+                niche=niche,
+                tier=tier,
+                fan_count=fan_count,
+                avg_engagement_rate=round(er, 4),
+                region="US",
+                custom_metadata={"source": "pinterest_synthetic_v0.1"},
+            )
+
+        def fetch_fan_profile(self, kol_id: str) -> CanonicalFanProfile:
+            rng = random.Random(self.seed ^ _seed_from(kol_id + "fan"))
+            # Pinterest skews female and 25-44
+            age = [0.05, 0.20, 0.35, 0.28, 0.08, 0.03, 0.01]
+            female = min(0.95, max(0.55, rng.gauss(0.76, 0.05)))
+            return CanonicalFanProfile(
+                age_dist=age,
+                gender_dist=[female, 1.0 - female],
+                region_dist=[0.45, 0.12, 0.08, 0.05, 0.30],
+                region_labels=["US", "UK", "CA", "AU", "OTHER"],
+                source="pinterest_synthetic_v0.1",
+            )
+    ```
+  </Step>
+
+  <Step title="Add platform priors">
+    Add a `PlatformConfig` entry to `backend/oransim/data/platforms.py`. Follow
+    the data-citation convention in the module docstring — include the source for
+    each `audience_skew` multiplier:
+
+    ```python
+    "pinterest": PlatformConfig(
+        name="pinterest",
+        cpm_cny=30.0,            # ~4.2 USD × 7.2 CNY
+        conversion_cost=4.5,
+        cold_start_days=0.7,
+        algo_diversity=0.60,     # Pinterest is interest-graph driven, not FYP
+        audience_skew={
+            # eMarketer 2024: Pinterest US 女 76.7% → 76.7/48.7 ≈ 1.57, cap 1.8
+            "female_boost": 1.57,
+            "male_boost": 0.65,
+            "young_boost": 1.2,
+            "senior_boost": 0.75,
+        },
+    ),
+    ```
+  </Step>
+
+  <Step title="Write tests">
+    Add tests under `tests/test_platforms_pinterest.py`. Use `SyntheticProvider`
+    so the tests are deterministic and require no external data:
+
+    ```python
+    import pytest
+    from oransim.platforms.pinterest.adapter import PinterestAdapter
+    from oransim.platforms.pinterest.providers.synthetic import PinterestSyntheticProvider
+
+
+    @pytest.fixture
+    def adapter():
+        return PinterestAdapter(data_provider=PinterestSyntheticProvider())
+
+
+    def test_simulate_impression_shape(adapter):
+        creative = type("Creative", (), {"caption": "Home decor inspo", "duration_sec": 0.0})()
+        result = adapter.simulate_impression(creative=creative, budget=10_000.0)
+        assert result["impressions"] > 0
+        assert result["clicks"] > 0
+        assert result["conversions"] > 0
+        assert result["platform"] == "pinterest"
+
+
+    def test_simulate_conversion_shape(adapter):
+        imp = {"impressions": 100_000.0}
+        result = adapter.simulate_conversion(imp)
+        assert result["conversions"] > 0
+
+
+    def test_get_kol_returns_canonical(adapter):
+        kol = adapter.get_kol("kol_001")
+        assert kol.platform == "pinterest"
+        assert kol.fan_count > 0
+        assert 0 < kol.avg_engagement_rate < 1.0
+    ```
+  </Step>
+
+  <Step title="Submit a PR">
+    Before opening a pull request:
+
+    - Run `pytest tests/test_platforms_pinterest.py -v` and confirm all tests pass
+    - Update the Platform Adapter Matrix table in `README.md` (add a new row with status "🟡 MVP")
+    - Update `docs/en/platforms/index.md` to add your platform
+    - Sign off every commit per the DCO requirement: `git commit -s`
+
+    Reference the [PR template](https://github.com/OranAi-Ltd/oransim/blob/main/.github/PULL_REQUEST_TEMPLATE.md) for the expected checklist.
+  </Step>
+</Steps>
+
+## DataProvider pattern
+
+The provider is bound at adapter construction time via `self.data_provider`. The adapter never imports a specific provider — it only calls the provider's methods (`fetch_kol`, `search_notes`, `fetch_fan_profile`). This means you can swap providers without touching the adapter:
+
+```python
+from oransim.platforms.pinterest.adapter import PinterestAdapter
+from oransim.platforms.pinterest.providers.synthetic import PinterestSyntheticProvider
+
+# Default: synthetic
+adapter = PinterestAdapter(data_provider=PinterestSyntheticProvider())
+
+# Later: replace with a CSV provider without changing any adapter code
+from oransim.platforms.pinterest.providers.csv import PinterestCSVProvider
+adapter.data_provider = PinterestCSVProvider(path="my_pinterest_export.csv")
+```
+
+The provider methods your adapter can call:
+
+| Method | Returns | When to implement |
+|---|---|---|
+| `fetch_kol(kol_id)` | `CanonicalKOL` | Required — used by `get_kol()` |
+| `fetch_fan_profile(kol_id)` | `CanonicalFanProfile` | Optional but recommended |
+| `search_notes(keyword, max_results)` | `list[CanonicalNote]` | Implement for search-based simulation |
+
+## Testing pattern with SyntheticProvider
+
+The recommended test pattern is to construct the adapter with `SyntheticProvider`, then assert shape and type contracts — not specific numeric values, since priors may change:
+
+```python
+adapter = MyPlatformAdapter(data_provider=SyntheticProvider())
+result = adapter.simulate_impression(creative=..., budget=10_000.0)
+
+# Assert shape contracts
+assert result["impressions"] > 0
+assert 0 < result["clicks"] <= result["impressions"]
+assert 0 < result["conversions"] <= result["clicks"]
+assert result["platform"] == "my_platform"
+
+# Assert CanonicalKOL contract
+kol = adapter.get_kol("test_kol_001")
+assert isinstance(kol, CanonicalKOL)
+assert kol.platform == "my_platform"
+assert 0 < kol.avg_engagement_rate < 1.0
+```
+
+## Submission checklist
+
+<AccordionGroup>
+  <Accordion title="Code">
+    - [ ] `adapter.py` implements all three abstract methods: `simulate_impression`, `simulate_conversion`, `get_kol`
+    - [ ] `platform_id` class attribute is set to a unique lowercase slug
+    - [ ] `providers/synthetic.py` provides a `SyntheticProvider` with `fetch_kol` and `fetch_fan_profile`
+    - [ ] All returned KOL/note objects are `CanonicalKOL` / `CanonicalNote` instances
+    - [ ] Platform priors added to `backend/oransim/data/platforms.py` with data-source citations
+  </Accordion>
+  <Accordion title="Tests">
+    - [ ] `tests/test_platforms_<platform>.py` exists
+    - [ ] Tests use `SyntheticProvider` — no external network calls
+    - [ ] `pytest tests/test_platforms_<platform>.py` passes on a clean install
+    - [ ] Shape contracts checked, not magic numbers
+  </Accordion>
+  <Accordion title="Docs">
+    - [ ] README Platform Adapter Matrix updated with new row
+    - [ ] `docs/en/platforms/index.md` updated
+    - [ ] `platform_id` added to `_build_adapter_registry()` in `backend/oransim/api_routers/adapters.py` if the adapter should be accessible via the HTTP API
+  </Accordion>
+  <Accordion title="Commit hygiene">
+    - [ ] All commits signed off: `git commit -s` (Developer Certificate of Origin)
+    - [ ] No binary blobs or training data committed
+    - [ ] PR description explains what differs from the XHS reference implementation
+  </Accordion>
+</AccordionGroup>
+
+## Request a new platform instead
+
+If you do not want to implement the adapter yourself but want to signal demand, open an [Adapter Request](https://github.com/OranAi-Ltd/oransim/issues/new?template=adapter_request.yml) issue. The template asks for the platform name, region, data-source availability, key fields that differ from the XHS model, and a business case. Adapters are prioritised by community demand.
+
+## Further reading
+
+- [Platform adapter overview](/platforms/overview) — full status matrix and DataProvider types
+- [XHS adapter](/platforms/xhs) — canonical v1 reference implementation
+- [TikTok adapter](/platforms/tiktok) — MVP implementation with FYP RL simulation
